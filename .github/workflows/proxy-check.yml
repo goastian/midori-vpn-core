@@ -1,0 +1,27 @@
+name: Proxy checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        go: ['1.22.x', 'stable']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+      - run: go test -race -count=1 -timeout=120s ./internal/proxy ./internal/config
+      - run: go vet ./internal/proxy ./internal/config
+      - run: go build ./cmd/vpn-core

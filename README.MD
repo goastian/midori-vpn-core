@@ -77,6 +77,56 @@ Public ports per node:
 Do not expose `8080/tcp` publicly. It should only be reachable by the local
 host nginx through `127.0.0.1:$VPN_CORE_HOST_PORT`.
 
+### Browser Proxy Protocols And G13 Rollout
+
+`PROXY_ENABLED=true` enables the authenticated proxy. CONNECT continues to carry
+HTTPS and WebSocket tunnels. HTTP requests in absolute form and direct WebSocket
+upgrades require the additional `PROXY_HTTP_FORWARD_ENABLED=true` setting on the
+Core node. It defaults to `false`; automatic deployment alone does not enable
+this new path. Docker Compose reads it from `.env`, and the host setup script
+includes an explicit opt-in prompt.
+
+With HTTP forwarding disabled, non-CONNECT requests receive `405` and
+`Allow: CONNECT`. With it enabled, HTTP requests use the same JWT authentication
+and per-user concurrency limit as CONNECT. Only absolute `http://` targets are
+accepted; HTTPS remains inside CONNECT. The standard-library reverse proxy
+handles HTTP bodies, responses and `Upgrade: websocket`. Proxy credentials are
+removed before the origin request. Transports belong to a single request, use
+the existing gateway/exit-node dial path, and never consult proxy environment
+variables or follow redirects internally.
+
+The server inventory's `supports_proxy` flag does not probe HTTP forwarding on a
+remote node. Enable the new setting per node; a published proxy port alone is
+not evidence that HTTP forwarding is enabled.
+
+The HTTP dial path checks every resolved address and dials only those checked IP
+literals. Loopback, private, link-local, multicast and unresolved targets are
+rejected. The existing explicit mesh-subnet exception remains subject to the
+existing mesh policy. A DNS failure does not permit a second unchecked lookup.
+Upstream failures return an error; the extension keeps HTTP, HTTPS, WS and WSS on
+its configured proxy route without a direct fallback. The scheme of the proxy
+transport remains independent of the requested URL protocol.
+
+Validation has separate layers:
+
+- `go test internal/proxy/forward.go internal/proxy/forward_test.go` exercises the
+  standard-library forwarding handler, destination policy and upgrade relay with
+  local fixtures, without a running Core, WireGuard, database or real identity.
+- `go test -race ./internal/proxy ./internal/config` includes the real dispatcher,
+  JWT fixture, opt-in default and shared concurrency limit. The `Proxy checks`
+  GitHub workflow runs it, vets these packages and builds `cmd/vpn-core` on Go
+  1.22 and stable. It does not deploy or configure a deployment dependency.
+- The extension's `test:proxy` fixture checks browser HTTP/HTTPS/WS/WSS routing,
+  legacy CONNECT-only rejection and failures without direct fallback. Its local
+  fixture proxy is separate from the deployed Go server.
+
+The deployed gateway, TLS termination, production identity provider and exit-node
+chain still need owner validation. Keep HTTP forwarding disabled until the full
+Core checks and a controlled protocol check on the intended deployment pass.
+Rollback is `PROXY_HTTP_FORWARD_ENABLED=false` followed by restarting the Core;
+CONNECT remains available. A successful fixture check is not proof of the
+deployed connection or a DNS/WebRTC leak test.
+
 ### Core-only `.env`
 
 The setup script prompts for:

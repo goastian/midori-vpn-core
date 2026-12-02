@@ -2,6 +2,24 @@ package config
 
 import "testing"
 
+func TestHTTPForwardingRequiresExplicitOptIn(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("VPN_CORE_TOKEN", "fixture-token")
+	t.Setenv("PROXY_ENABLED", "true")
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{{"", false}, {"false", false}, {"true", true}, {"invalid", false}} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("PROXY_HTTP_FORWARD_ENABLED", tc.value)
+			cfg := Load()
+			if !cfg.ProxyEnabled || cfg.ProxyHTTPForwardEnabled != tc.want {
+				t.Fatalf("proxy enabled = %v, HTTP forwarding = %v; want true, %v", cfg.ProxyEnabled, cfg.ProxyHTTPForwardEnabled, tc.want)
+			}
+		})
+	}
+}
+
 func TestAuthentikURLsFromApplicationURL(t *testing.T) {
 	cfg := &Config{
 		AuthentikIssuer:  "https://accounts.astian.org/application/o/midori-vpn",

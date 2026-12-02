@@ -22,6 +22,7 @@ REDIS_PASSWORD=""
 CORE_ALLOWED_HOSTS=""
 TRUSTED_PROXIES="172.16.0.0/12"
 PROXY_ENABLED="false"
+PROXY_HTTP_FORWARD_ENABLED="false"
 PROXY_PORT="8888"
 PROXY_HOST_PORT="18888"
 LETSENCRYPT_STAGING="true"
@@ -331,6 +332,7 @@ CORE_ALLOWED_HOSTS=$CORE_ALLOWED_HOSTS
 TRUSTED_PROXIES=$TRUSTED_PROXIES
 
 PROXY_ENABLED=$PROXY_ENABLED
+PROXY_HTTP_FORWARD_ENABLED=$PROXY_HTTP_FORWARD_ENABLED
 PROXY_PORT=$PROXY_PORT
 PROXY_HOST_PORT=$PROXY_HOST_PORT
 
@@ -373,6 +375,7 @@ collect_inputs() {
   TRUSTED_PROXIES="$(prompt_required "TRUSTED_PROXIES" "$TRUSTED_PROXIES")"
   PROXY_ENABLED="$(prompt_bool "Enable HTTP CONNECT proxy" "$PROXY_ENABLED")"
   if [ "$PROXY_ENABLED" = "true" ]; then
+    PROXY_HTTP_FORWARD_ENABLED="$(prompt_bool "Enable HTTP forwarding and WebSocket upgrades (opt-in rollout)" "$PROXY_HTTP_FORWARD_ENABLED")"
     PROXY_PORT="$(prompt_required "Proxy public TCP port (extension clients)" "$PROXY_PORT")"
     PROXY_HOST_PORT="$(prompt_required "Proxy host loopback upstream port (nginx stream -> docker)" "$PROXY_HOST_PORT")"
   fi

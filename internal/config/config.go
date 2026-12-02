@@ -70,10 +70,11 @@ type Config struct {
 	// VPN client configuration
 	VpnDNS string // comma-separated DNS servers pushed to VPN clients
 
-	// HTTP CONNECT proxy
-	ProxyEnabled         bool // enable the HTTP CONNECT forward proxy
-	ProxyPort            int  // TCP port for the forward proxy (default 8888)
-	ProxyMaxConnsPerUser int  // max concurrent CONNECT tunnels per user (default 20)
+	// Browser proxy
+	ProxyEnabled            bool // enable the authenticated browser proxy
+	ProxyHTTPForwardEnabled bool // opt in to HTTP forwarding and WebSocket upgrades
+	ProxyPort               int  // TCP port for the forward proxy (default 8888)
+	ProxyMaxConnsPerUser    int  // max concurrent proxy operations per user (default 20)
 
 	// WebSocket limits per plan
 	WSMaxGlobal int // max global WS connections (0 = unlimited)
@@ -136,9 +137,10 @@ func Load() *Config {
 
 		VpnDNS: getEnv("VPN_DNS", "1.1.1.1, 8.8.8.8"),
 
-		ProxyEnabled:         getEnvBool("PROXY_ENABLED", false),
-		ProxyPort:            getEnvInt("PROXY_PORT", 8888),
-		ProxyMaxConnsPerUser: getEnvInt("PROXY_MAX_CONNS_PER_USER", 20),
+		ProxyEnabled:            getEnvBool("PROXY_ENABLED", false),
+		ProxyHTTPForwardEnabled: getEnvBool("PROXY_HTTP_FORWARD_ENABLED", false),
+		ProxyPort:               getEnvInt("PROXY_PORT", 8888),
+		ProxyMaxConnsPerUser:    getEnvInt("PROXY_MAX_CONNS_PER_USER", 20),
 
 		WSMaxGlobal: getEnvInt("WS_MAX_GLOBAL", 1000),
 		WSMaxFree:   getEnvInt("WS_MAX_FREE", 1),

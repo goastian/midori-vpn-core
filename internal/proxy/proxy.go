@@ -23,7 +23,7 @@ import (
 	"github.com/goastian/midori-vpn-core/internal/repo"
 )
 
-// Server implements an HTTP CONNECT forward proxy with JWT authentication.
+// Server implements an authenticated CONNECT proxy with optional HTTP forwarding.
 type Server struct {
 	cfg  *config.Config
 	jwks *auth.JWKSProvider
@@ -79,9 +79,10 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// ServeHTTP handles all incoming requests. Only CONNECT is supported.
+// ServeHTTP authenticates both CONNECT tunnels and enabled HTTP forwarding.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodConnect {
+	if r.Method != http.MethodConnect && !s.cfg.ProxyHTTPForwardEnabled {
+		w.Header().Set("Allow", http.MethodConnect)
 		http.Error(w, "only CONNECT is supported", http.StatusMethodNotAllowed)
 		return
 	}
@@ -95,8 +96,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("proxy CONNECT authenticated", "user", sub, "target", r.Host, "remote", r.RemoteAddr)
-
 	// Per-user concurrency limit
 	if !s.acquireSlot(sub) {
 		slog.Warn("proxy concurrency limit hit", "user", sub)
@@ -104,6 +103,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseSlot(sub)
+	if r.Method != http.MethodConnect {
+		serveForwardHTTP(w, r, func(ctx context.Context, target string) (net.Conn, error) {
+			return s.dialForwardTarget(ctx, sub, target)
+		})
+		return
+	}
+
+	slog.Info("proxy CONNECT authenticated", "user", sub, "target", r.Host, "remote", r.RemoteAddr)
 
 	// Validate target: must be host:port
 	host, port, err := net.SplitHostPort(r.Host)
@@ -221,6 +228,7 @@ func dialViaProxy(proxyHost string, proxyPort int, target string) (net.Conn, err
 	if err != nil {
 		return nil, fmt.Errorf("dial exit proxy %s: %w", proxyAddr, err)
 	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	// Send CONNECT request to upstream proxy (no auth — mesh-internal)
 	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
@@ -243,6 +251,7 @@ func dialViaProxy(proxyHost string, proxyPort int, target string) (net.Conn, err
 	}
 
 	slog.Info("proxy chained via exit node", "exit_proxy", proxyAddr, "target", target)
+	conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
