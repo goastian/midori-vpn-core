@@ -88,6 +88,11 @@ func NewRouterWithDB(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jw
 			r.Use(jwtMW)
 			r.Use(control.BannedCheck)
 
+			credentials := control.NewProxyCredentialsHandler(pool)
+			r.Post("/proxy-credentials", credentials.Issue)
+			r.Delete("/proxy-sessions/{sessionID}", credentials.Revoke)
+			r.Put("/proxy-sessions/{sessionID}/exit-node", credentials.SetExitNode)
+			r.Delete("/proxy-sessions/{sessionID}/exit-node", credentials.SetExitNode)
 			r.Get("/me", ch.Me)
 			r.Post("/keypair", ch.GenerateKeypair)
 			r.Get("/servers", ch.ListServers)
@@ -175,6 +180,7 @@ func NewRouterWithDB(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jw
 		go control.StartStatsSync(jobCtx, pool, wsHub)
 		go control.StartPeerCleanup(jobCtx, pool)
 		go control.StartSessionMeshCleanup(jobCtx, pool)
+		go control.StartProxyCredentialCleanup(jobCtx, pool)
 		SetJobCancel(jobCancel)
 	}
 

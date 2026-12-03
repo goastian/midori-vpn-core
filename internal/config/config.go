@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 type Config struct {
@@ -71,10 +73,11 @@ type Config struct {
 	VpnDNS string // comma-separated DNS servers pushed to VPN clients
 
 	// Browser proxy
-	ProxyEnabled            bool // enable the authenticated browser proxy
-	ProxyHTTPForwardEnabled bool // opt in to HTTP forwarding and WebSocket upgrades
-	ProxyPort               int  // TCP port for the forward proxy (default 8888)
-	ProxyMaxConnsPerUser    int  // max concurrent proxy operations per user (default 20)
+	ProxyServerID           string // vpn_servers UUID identifying this core; required for proxy credentials
+	ProxyEnabled            bool   // enable the authenticated browser proxy
+	ProxyHTTPForwardEnabled bool   // opt in to HTTP forwarding and WebSocket upgrades
+	ProxyPort               int    // TCP port for the forward proxy (default 8888)
+	ProxyMaxConnsPerUser    int    // max concurrent proxy operations per user (default 20)
 
 	// WebSocket limits per plan
 	WSMaxGlobal int // max global WS connections (0 = unlimited)
@@ -137,6 +140,7 @@ func Load() *Config {
 
 		VpnDNS: getEnv("VPN_DNS", "1.1.1.1, 8.8.8.8"),
 
+		ProxyServerID:           getEnv("PROXY_SERVER_ID", ""),
 		ProxyEnabled:            getEnvBool("PROXY_ENABLED", false),
 		ProxyHTTPForwardEnabled: getEnvBool("PROXY_HTTP_FORWARD_ENABLED", false),
 		ProxyPort:               getEnvInt("PROXY_PORT", 8888),
@@ -229,6 +233,11 @@ func Load() *Config {
 	}
 	if cfg.MaxDevicesPerUser < 0 {
 		log.Fatalf("FATAL: MAX_DEVICES_PER_USER must be >= 0, got %d", cfg.MaxDevicesPerUser)
+	}
+	if cfg.ProxyEnabled {
+		if id, err := uuid.Parse(cfg.ProxyServerID); err != nil || id == uuid.Nil {
+			log.Fatal("FATAL: PROXY_SERVER_ID must identify this core in vpn_servers")
+		}
 	}
 	if cfg.ProxyPort < 1 || cfg.ProxyPort > 65535 {
 		log.Fatalf("FATAL: PROXY_PORT must be between 1 and 65535, got %d", cfg.ProxyPort)

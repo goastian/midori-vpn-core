@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/lestrrat-go/jwx/v2/jwt"
 
 	"github.com/goastian/midori-vpn-core/internal/auth"
 	"github.com/goastian/midori-vpn-core/internal/config"
@@ -26,10 +25,9 @@ import (
 // Server implements an authenticated CONNECT proxy with optional HTTP forwarding.
 type Server struct {
 	cfg  *config.Config
-	jwks *auth.JWKSProvider
 	addr string
 
-	// Optional DB pool for exit-node lookup
+	// DB pool for scoped credentials and session routes
 	pool *pgxpool.Pool
 
 	// Per-user concurrency limiter
@@ -42,14 +40,13 @@ type Server struct {
 func New(cfg *config.Config, jwks *auth.JWKSProvider) *Server {
 	return &Server{
 		cfg:      cfg,
-		jwks:     jwks,
 		addr:     fmt.Sprintf(":%d", cfg.ProxyPort),
 		active:   make(map[string]int),
 		maxConns: cfg.ProxyMaxConnsPerUser,
 	}
 }
 
-// NewWithDB creates a proxy server that can chain connections through a user's
+// NewWithDB creates a proxy server that can chain connections through a session's
 // selected exit node when one is configured in the database.
 func NewWithDB(cfg *config.Config, jwks *auth.JWKSProvider, pool *pgxpool.Pool) *Server {
 	s := New(cfg, jwks)
@@ -87,30 +84,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authenticate via Proxy-Authorization: Bearer <jwt> or Basic (password=jwt)
-	sub, err := s.authenticate(r)
+	// Authenticate via Proxy-Authorization: Bearer <credential> or Basic (password=credential)
+	principal, err := s.authenticate(r)
 	if err != nil {
-		slog.Info("proxy auth failed", "remote", r.RemoteAddr, "target", r.Host, "error", err)
+		slog.Debug("proxy request rejected", "reason", "authentication")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="midorivpn"`)
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
 
 	// Per-user concurrency limit
-	if !s.acquireSlot(sub) {
-		slog.Warn("proxy concurrency limit hit", "user", sub)
+	if !s.acquireSlot(principal.UserID.String()) {
+		slog.Debug("proxy request rejected", "reason", "concurrency")
 		http.Error(w, "too many concurrent connections", http.StatusTooManyRequests)
 		return
 	}
-	defer s.releaseSlot(sub)
+	defer s.releaseSlot(principal.UserID.String())
 	if r.Method != http.MethodConnect {
 		serveForwardHTTP(w, r, func(ctx context.Context, target string) (net.Conn, error) {
-			return s.dialForwardTarget(ctx, sub, target)
+			return s.dialForwardTarget(ctx, principal, target)
 		})
 		return
 	}
-
-	slog.Info("proxy CONNECT authenticated", "user", sub, "target", r.Host, "remote", r.RemoteAddr)
 
 	// Validate target: must be host:port
 	host, port, err := net.SplitHostPort(r.Host)
@@ -121,7 +116,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Block requests to private/reserved IP ranges (SSRF protection)
 	if isPrivateTarget(host) {
-		slog.Warn("proxy SSRF attempt blocked", "user", sub, "target", r.Host)
+		slog.Debug("proxy request rejected", "reason", "target_policy")
 		http.Error(w, "forbidden target", http.StatusForbidden)
 		return
 	}
@@ -130,9 +125,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = port
 
 	// Dial the target (or chain through exit node if configured)
-	targetConn, err := s.dialTarget(r.Context(), sub, r.Host)
+	targetConn, err := s.dialTarget(r.Context(), principal, r.Host)
 	if err != nil {
-		slog.Warn("proxy dial failed", "user", sub, "target", r.Host, "error", err)
+		slog.Debug("proxy request failed", "reason", "upstream_unavailable")
 		http.Error(w, "failed to connect to target", http.StatusBadGateway)
 		return
 	}
@@ -144,8 +139,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(maxTunnelDuration)
 	targetConn.SetDeadline(deadline)
 
-	slog.Info("proxy tunnel established", "user", sub, "target", r.Host)
-
 	// Hijack the client connection
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -154,7 +147,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	clientConn, _, err := hijacker.Hijack()
 	if err != nil {
-		slog.Error("proxy hijack failed", "error", err)
+		slog.Debug("proxy request failed", "reason", "hijack")
 		return
 	}
 	defer clientConn.Close()
@@ -163,15 +156,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Send 200 Connection Established
 	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-	tunnelStart := time.Now()
-
 	// Bidirectional copy: use sync.Once to close both sides when either
-	// direction finishes, then wait for both goroutines to complete so that
-	// byte counts from both directions are accurately captured.
+	// direction finishes, then wait for both goroutines to complete.
 	var (
 		wg        sync.WaitGroup
-		bytesUp   int64
-		bytesDown int64
 		closeOnce sync.Once
 	)
 	closeAll := func() {
@@ -185,39 +173,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer wg.Done()
 		defer closeAll()
-		bytesUp, _ = io.Copy(targetConn, clientConn)
+		_, _ = io.Copy(targetConn, clientConn)
 	}()
 	go func() {
 		defer wg.Done()
 		defer closeAll()
-		bytesDown, _ = io.Copy(clientConn, targetConn)
+		_, _ = io.Copy(clientConn, targetConn)
 	}()
 
 	wg.Wait()
 
-	slog.Info("proxy tunnel closed",
-		"user", sub,
-		"target", r.Host,
-		"duration_s", int(time.Since(tunnelStart).Seconds()),
-		"bytes_up", bytesUp,
-		"bytes_down", bytesDown,
-	)
 }
 
 // dialTarget opens a TCP connection to target, optionally chaining through
-// the user's selected exit-node proxy (CONNECT-over-CONNECT).
-func (s *Server) dialTarget(ctx context.Context, sub string, target string) (net.Conn, error) {
-	if s.pool != nil {
-		userUUID, err := uuid.Parse(sub)
-		if err == nil {
-			exitRepo := repo.NewExitNodeRepo(s.pool)
-			sel, err := exitRepo.GetUserExitNode(ctx, userUUID)
-			if err == nil && sel != nil && sel.MeshIP != "" && sel.ProxyPort > 0 && sel.ProxyScheme == "http-connect" {
-				return dialViaProxy(sel.MeshIP, sel.ProxyPort, target)
-			}
-		}
+// the session-selected exit-node proxy (CONNECT-over-CONNECT).
+func (s *Server) dialTarget(ctx context.Context, principal *repo.ProxyPrincipal, target string) (net.Conn, error) {
+	if s.pool == nil {
+		return nil, fmt.Errorf("proxy credentials store unavailable")
 	}
-	return net.DialTimeout("tcp", target, 10*time.Second)
+	selected, err := repo.NewProxyCredentialRepo(s.pool).ExitNode(ctx, principal)
+	if err != nil {
+		return nil, fmt.Errorf("session route unavailable")
+	}
+	if selected != nil {
+		return dialViaProxy(selected.MeshIP, selected.ProxyPort, target)
+	}
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", target)
 }
 
 // dialViaProxy chains an HTTP CONNECT through an upstream proxy at host:port
@@ -250,25 +231,22 @@ func dialViaProxy(proxyHost string, proxyPort int, target string) (net.Conn, err
 		return nil, fmt.Errorf("exit proxy CONNECT failed: %s", resp.Status)
 	}
 
-	slog.Info("proxy chained via exit node", "exit_proxy", proxyAddr, "target", target)
 	conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
-// authenticate extracts and validates the JWT from Proxy-Authorization header.
-// Accepts both "Bearer <jwt>" and "Basic <base64>" where the password is the JWT
+// authenticate validates a scoped credential from Proxy-Authorization.
+// Accepts both "Bearer <credential>" and "Basic <base64>" where the password is the credential
 // (the latter is required for Chrome extension compatibility via onAuthRequired).
-// JWE tokens (encrypted, 5 dot-segments) are validated via introspection since
-// they cannot be verified with JWKS public keys.
-func (s *Server) authenticate(r *http.Request) (string, error) {
+func (s *Server) authenticate(r *http.Request) (*repo.ProxyPrincipal, error) {
 	header := r.Header.Get("Proxy-Authorization")
 	if header == "" {
-		return "", fmt.Errorf("missing Proxy-Authorization header")
+		return nil, fmt.Errorf("missing Proxy-Authorization header")
 	}
 
 	parts := strings.SplitN(header, " ", 2)
 	if len(parts) != 2 {
-		return "", fmt.Errorf("invalid Proxy-Authorization format")
+		return nil, fmt.Errorf("invalid Proxy-Authorization format")
 	}
 
 	var tokenStr string
@@ -278,61 +256,26 @@ func (s *Server) authenticate(r *http.Request) (string, error) {
 	case strings.EqualFold(parts[0], "basic"):
 		decoded, err := base64.StdEncoding.DecodeString(parts[1])
 		if err != nil {
-			return "", fmt.Errorf("invalid basic auth encoding: %w", err)
+			return nil, fmt.Errorf("invalid basic auth encoding: %w", err)
 		}
-		// Format: "user:jwt_token" — extract the part after the first ':'
+		// Format: "user:proxy_credential" — extract the part after the first ':'
 		colonIdx := strings.IndexByte(string(decoded), ':')
 		if colonIdx < 0 {
-			return "", fmt.Errorf("invalid basic auth format")
+			return nil, fmt.Errorf("invalid basic auth format")
 		}
 		tokenStr = string(decoded[colonIdx+1:])
 		if tokenStr == "" {
-			return "", fmt.Errorf("empty token in basic auth")
+			return nil, fmt.Errorf("empty token in basic auth")
 		}
 	default:
-		return "", fmt.Errorf("unsupported auth scheme: %s", parts[0])
+		return nil, fmt.Errorf("unsupported auth scheme: %s", parts[0])
 	}
 
-	// JWE tokens (5 dot-separated segments) are encrypted and cannot be
-	// validated locally with JWKS — use introspection instead.
-	if strings.Count(tokenStr, ".") == 4 {
-		slog.Debug("proxy: JWE token detected, using introspection")
-		claims, err := auth.IntrospectTokenCached(s.cfg, tokenStr)
-		if err != nil {
-			return "", fmt.Errorf("JWE introspection failed: %w", err)
-		}
-		if claims.Sub == "" {
-			return "", fmt.Errorf("missing sub claim in introspection")
-		}
-		return claims.Sub, nil
+	serverID, err := uuid.Parse(s.cfg.ProxyServerID)
+	if err != nil || s.pool == nil || !strings.HasPrefix(tokenStr, "mpx_") || len(tokenStr) != 47 {
+		return nil, fmt.Errorf("scoped proxy credential required")
 	}
-
-	keySet := s.jwks.KeySet()
-	token, err := jwt.Parse(
-		[]byte(tokenStr),
-		jwt.WithKeySet(keySet),
-		jwt.WithValidate(true),
-		jwt.WithAcceptableSkew(30*time.Second),
-	)
-	if err != nil {
-		return "", fmt.Errorf("invalid token: %w", err)
-	}
-
-	expectedIssuer := s.cfg.AuthentikTokenIssuer()
-	if expectedIssuer != "" {
-		actual := strings.TrimRight(token.Issuer(), "/")
-		expected := strings.TrimRight(expectedIssuer, "/")
-		if actual != expected {
-			return "", fmt.Errorf("issuer mismatch: got %s, want %s", actual, expected)
-		}
-	}
-
-	sub := token.Subject()
-	if sub == "" {
-		return "", fmt.Errorf("missing sub claim")
-	}
-
-	return sub, nil
+	return repo.NewProxyCredentialRepo(s.pool).Authenticate(r.Context(), tokenStr, serverID)
 }
 
 func (s *Server) acquireSlot(sub string) bool {

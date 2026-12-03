@@ -224,13 +224,16 @@ func (h *Handler) ListServers(w http.ResponseWriter, r *http.Request) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 type ServerPingResult struct {
-	ServerID    uuid.UUID `json:"server_id"`
-	Name        string    `json:"name"`
-	Host        string    `json:"host"`
-	Location    string    `json:"location"`
-	CountryCode string    `json:"country_code"`
-	LatencyMs   int64     `json:"latency_ms"`
-	Available   bool      `json:"available"`
+	ServerID          uuid.UUID `json:"server_id"`
+	Name              string    `json:"name"`
+	Host              string    `json:"host"`
+	Location          string    `json:"location"`
+	CountryCode       string    `json:"country_code"`
+	LatencyMs         int64     `json:"latency_ms"`
+	MeasurementSource string    `json:"measurement_source"`
+	MeasurementTarget string    `json:"measurement_target"`
+	MeasuredAt        time.Time `json:"measured_at"`
+	Available         bool      `json:"available"`
 }
 
 func (h *Handler) PingServers(w http.ResponseWriter, r *http.Request) {
@@ -264,6 +267,8 @@ func buildServerPingResults(servers []models.VPNServer) []ServerPingResult {
 		go func(idx int, server models.VPNServer) {
 			defer wg.Done()
 			result := ServerPingResult{
+				MeasurementSource: "control", MeasurementTarget: "core_health", MeasuredAt: time.Now().UTC(),
+				LatencyMs:   -1,
 				ServerID:    server.ID,
 				Name:        server.Name,
 				Host:        server.Host,

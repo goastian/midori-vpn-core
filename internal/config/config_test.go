@@ -6,6 +6,7 @@ func TestHTTPForwardingRequiresExplicitOptIn(t *testing.T) {
 	t.Setenv("APP_ENV", "development")
 	t.Setenv("VPN_CORE_TOKEN", "fixture-token")
 	t.Setenv("PROXY_ENABLED", "true")
+	t.Setenv("PROXY_SERVER_ID", "a79fe1b8-5924-41e6-9d4e-1203e576103f")
 	for _, tc := range []struct {
 		value string
 		want  bool

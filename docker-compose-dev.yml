@@ -6,6 +6,11 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     # Host must pre-load the wireguard kernel module:
     #   modprobe wireguard
     cap_add:

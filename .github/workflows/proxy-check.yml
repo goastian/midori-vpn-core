@@ -14,6 +14,22 @@ jobs:
     strategy:
       matrix:
         go: ['1.22.x', 'stable']
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture
+          POSTGRES_DB: proxy_fixture
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d proxy_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://fixture:fixture@127.0.0.1:5432/proxy_fixture?sslmode=disable
     steps:
       - uses: actions/checkout@v6
         with:
@@ -23,5 +39,6 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: true
       - run: go test -race -count=1 -timeout=120s ./internal/proxy ./internal/config
-      - run: go vet ./internal/proxy ./internal/config
+      - run: go test -race -count=1 -timeout=120s ./internal/control -run 'TestProxyCredentialLifecycleAndSessionIsolation|TestServerHealthMeasurementContract'
+      - run: go vet ./internal/proxy ./internal/config ./internal/control ./internal/repo ./internal/api
       - run: go build ./cmd/vpn-core

@@ -49,6 +49,10 @@ func JWTMiddleware(cfg *config.Config, pool *pgxpool.Pool, jwks *JWKSProvider) f
 				return
 			}
 			tokenStr = strings.TrimSpace(tokenStr)
+			if strings.HasPrefix(tokenStr, "mpx_") {
+				http.Error(w, `{"ok":false,"error":"proxy credentials cannot authorize control requests"}`, http.StatusUnauthorized)
+				return
+			}
 			tokenKind := "jwt"
 			if isJWE(tokenStr) {
 				tokenKind = "jwe"
@@ -202,6 +206,9 @@ func getStringSliceClaim(token jwt.Token, key string) []string {
 // ValidateTokenOnly checks if a JWT is valid without extracting user info.
 // Used for WebSocket authentication via query parameter.
 func ValidateTokenOnly(cfg *config.Config, jwks *JWKSProvider, tokenStr string) bool {
+	if strings.HasPrefix(tokenStr, "mpx_") {
+		return false
+	}
 	if isJWE(tokenStr) {
 		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
 		if intErr != nil {
@@ -246,6 +253,9 @@ type WSClaims struct {
 
 // ValidateTokenAndExtractClaims validates a JWT and returns the subject and groups.
 func ValidateTokenAndExtractClaims(cfg *config.Config, jwks *JWKSProvider, tokenStr string) (*WSClaims, error) {
+	if strings.HasPrefix(tokenStr, "mpx_") {
+		return nil, fmt.Errorf("proxy credentials cannot authorize WebSocket requests")
+	}
 	if isJWE(tokenStr) {
 		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
 		if intErr != nil {

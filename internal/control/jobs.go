@@ -21,6 +21,25 @@ const (
 	peerCleanupTimeout         = 60 * time.Second
 )
 
+func StartProxyCredentialCleanup(parent context.Context, pool *pgxpool.Pool) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		_, credentialErr := pool.Exec(ctx, `DELETE FROM proxy_credentials WHERE expires_at <= NOW()`)
+		_, sessionErr := pool.Exec(ctx, `DELETE FROM proxy_sessions WHERE expires_at <= NOW()`)
+		cancel()
+		if credentialErr != nil || sessionErr != nil {
+			slog.Warn("proxy credential cleanup failed")
+		}
+		select {
+		case <-parent.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 // StartStatsSync runs every 60s: syncs peer stats from all cores via REST
 // and broadcasts updated stats to WebSocket clients.
 func StartStatsSync(parentCtx context.Context, pool *pgxpool.Pool, hub *WSHub) {

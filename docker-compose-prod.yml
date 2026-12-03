@@ -16,6 +16,11 @@ services:
       dockerfile: Dockerfile
     image: goastian/vpn-core:latest
     restart: always
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     cap_add:
       - NET_ADMIN
     sysctls:

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -103,6 +105,7 @@ func serveForwardHTTP(w http.ResponseWriter, r *http.Request, dial forwardDialer
 	}
 	defer transport.CloseIdleConnections()
 	handler := &httputil.ReverseProxy{
+		ErrorLog:  log.New(io.Discard, "", 0),
 		Transport: transport,
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.Out.Host = request.In.URL.Host

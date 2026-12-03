@@ -113,7 +113,7 @@ Validation has separate layers:
   standard-library forwarding handler, destination policy and upgrade relay with
   local fixtures, without a running Core, WireGuard, database or real identity.
 - `go test -race ./internal/proxy ./internal/config` includes the real dispatcher,
-  JWT fixture, opt-in default and shared concurrency limit. The `Proxy checks`
+  scoped credential/PostgreSQL fixtures, opt-in default and shared concurrency limit. The `Proxy checks`
   GitHub workflow runs it, vets these packages and builds `cmd/vpn-core` on Go
   1.22 and stable. It does not deploy or configure a deployment dependency.
 - The extension's `test:proxy` fixture checks browser HTTP/HTTPS/WS/WSS routing,
@@ -126,6 +126,67 @@ Core checks and a controlled protocol check on the intended deployment pass.
 Rollback is `PROXY_HTTP_FORWARD_ENABLED=false` followed by restarting the Core;
 CONNECT remains available. A successful fixture check is not proof of the
 deployed connection or a DNS/WebRTC leak test.
+
+### Scoped browser proxy credentials and session routes
+
+Apply migration `000020` to the shared PostgreSQL database before upgrading the
+control service and cores. Set `PROXY_SERVER_ID` to this core's `vpn_servers.id`
+when enabling the proxy. Every core must use its own ID and reach the shared
+credential store. The proxy rejects general Authentik access/JWE tokens.
+
+`POST /api/v1/control/proxy-credentials` requires a control access token and JSON
+`{ "session_id": "<client-generated UUID>", "server_id": "<server UUID>" }`.
+It returns `proxy_token`, `expires_in: 300`, `session_id`, `audience: midori-proxy`,
+`scope: proxy:connect` and `proxy_endpoints` containing the authorized server ID,
+host and port. Credentials are opaque random 256-bit secrets; only SHA-256 hashes
+are stored. `proxy:connect` authorizes browser TCP proxy operations (CONNECT and,
+when explicitly enabled, HTTP/WS forwarding); it grants no control or WebSocket
+API access. Responses use `Cache-Control: no-store`.
+
+The extension obtains these credentials for the applied route, deduplicates
+concurrent acquisition, checks the contract and answers the authorized 407
+challenger with the proxy credential. Backend failure cancels proxy authentication
+without falling back to the access token. Proxy credentials stay in memory;
+only the non-secret session UUID persists locally. Successful logout revokes the
+proxy session before deleting local credentials. A failed revocation is reported
+and can be retried; deleting local storage alone does not revoke remote credentials.
+
+`DELETE /api/v1/control/proxy-sessions/{sessionID}` revokes that user's session.
+Revocation, bans and expiry are checked against PostgreSQL for new proxy requests.
+Existing tunnels are not terminated by revocation; their maximum lifetime is two
+hours. Sessions expire after 24 hours without credential issuance. Expired rows
+are removed on issuance and by an hourly cleanup job (also run at startup).
+
+Use `PUT /api/v1/control/proxy-sessions/{sessionID}/exit-node` with
+`{ "mesh_ip": "10.200.x.y", "proxy_scheme": "http-connect", "proxy_port": 8080 }`.
+`DELETE` on the same path clears only that session's selection. Membership and TCP
+capability are checked on selection and again when dialing; an unavailable node
+or lookup failure returns an error. It never changes another session or silently
+uses direct routing. List compatible nodes with
+`GET /api/v1/control/mesh/exit-nodes?transport=http-connect`. The default inventory
+continues to describe SOCKS5 desktop capabilities and does not imply SOCKS5 chaining
+in the core. Legacy per-user `PUT/DELETE /mesh/exit-node` now return 410; clients must
+migrate, and old selections are deliberately not copied into new sessions.
+
+`/servers/ping` retains its compatibility path and `latency_ms`, but identifies
+`measurement_source: control`, `measurement_target: core_health` and `measured_at`.
+Unavailable measurements use `latency_ms: -1`. This is an HTTP health check from
+control to the core, not browser latency or tunnel throughput.
+
+### Proxy events and deployment retention
+
+Proxy application events omit user/session identifiers, targets, remote IPs,
+tokens, byte counts and tunnel durations, including at debug level. Request errors
+use fixed reason codes; raw dial errors are not logged. The supplied nginx stream
+configuration disables access/error output for proxy connections. Compose limits
+the core's local Docker log driver to three 10 MB files; this bounds size, not age.
+Apply/recreate containers and reload the actual gateway to adopt these settings.
+
+These repository defaults do not certify deployment logging. Before advertising
+absence of browsing logs, verify the running gateway, Docker/journald configuration,
+load balancer/CDN, exporters, historical logs, backups and deletion schedules.
+Control audit records and credential/session metadata have separate purposes and
+retention; proxy event minimization is not a general zero-log guarantee.
 
 ### Core-only `.env`
 
@@ -278,7 +339,7 @@ Availability notes:
 | `GET` | `/api/v1/control/me` | Current user profile |
 | `POST` | `/api/v1/control/keypair` | Generate keypair (for browser clients) |
 | `GET` | `/api/v1/control/servers` | List active VPN servers |
-| `GET` | `/api/v1/control/servers/ping` | Ping all servers (latency check) |
+| `GET` | `/api/v1/control/servers/ping` | Control-to-core HTTP health latency (not browser ping) |
 | `POST` | `/api/v1/control/connections` | Connect to a VPN server |
 | `GET` | `/api/v1/control/connections` | List my active connections |
 | `DELETE` | `/api/v1/control/connections/{id}` | Disconnect from a server |
