@@ -1,0 +1,12 @@
+[Unit]
+Description=MidoriVPN %i private certificate expiry check
+
+[Service]
+Type=oneshot
+User=midorivpn
+ExecStart=/usr/local/libexec/midorivpn-check-private-certificate-expiry %i
+NoNewPrivileges=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+SyslogLevelPrefix=true

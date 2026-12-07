@@ -1,0 +1,11 @@
+[Unit]
+Description=Check MidoriVPN public TLS renewal twice daily
+
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=3600
+Persistent=true
+Unit=midorivpn-public-acme.service
+
+[Install]
+WantedBy=timers.target

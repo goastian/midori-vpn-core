@@ -1,0 +1,21 @@
+ARG SOURCE_DATE_EPOCH=0
+FROM docker.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
+RUN apk add --no-cache \
+      busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
+      pgbouncer=1.25.2-r0 \
+      postgresql18-client=18.7-r0 && \
+    addgroup -S -g 71 pgbouncer && \
+    adduser -S -D -H -u 71 -G pgbouncer pgbouncer && \
+    install -d -o pgbouncer -g pgbouncer -m 0700 /run/pgbouncer && \
+    install -d -m 0755 /usr/share/midorivpn && \
+    : > /var/log/apk.log
+
+COPY --chmod=0755 deploy/pgbouncer/entrypoint.sh /usr/local/bin/midorivpn-pgbouncer
+COPY --chmod=0444 deploy/pgbouncer/pgbouncer.ini.template /usr/share/midorivpn/pgbouncer.ini.template
+
+USER pgbouncer
+EXPOSE 6432
+ENTRYPOINT ["/usr/local/bin/midorivpn-pgbouncer"]

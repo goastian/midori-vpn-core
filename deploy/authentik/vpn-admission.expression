@@ -1,0 +1,2 @@
+# Application-scoped admission; never grant real group or admin membership.
+return bool(request.user.is_authenticated and request.user.is_active)

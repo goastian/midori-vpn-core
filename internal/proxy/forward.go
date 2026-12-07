@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -16,37 +17,35 @@ import (
 
 type forwardDialer func(context.Context, string) (net.Conn, error)
 
-var errForbiddenForwardTarget = errors.New("forbidden forward target")
-
-type forwardResolver interface {
-	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+// Set the absolute deadline after hijacking, when net/http no longer owns the
+// client socket. This is used for both CONNECT and WebSocket upgrades.
+type deadlineWriter struct {
+	http.ResponseWriter
+	deadline  time.Time
+	ctx       context.Context
+	stopClose func() bool
 }
 
-func resolveForwardAddresses(ctx context.Context, target string, resolver forwardResolver, allowMesh func(net.IP) bool) ([]string, error) {
-	host, port, err := net.SplitHostPort(target)
+func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *deadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffer, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err != nil {
-		return nil, fmt.Errorf("invalid forward target")
+		return nil, nil, err
 	}
-	lower := strings.TrimSuffix(strings.ToLower(host), ".")
-	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") {
-		return nil, errForbiddenForwardTarget
+	if err := conn.SetDeadline(w.deadline); err != nil {
+		conn.Close()
+		return nil, nil, err
 	}
-	addresses, err := resolver.LookupIPAddr(ctx, host)
-	if err != nil || len(addresses) == 0 {
-		return nil, fmt.Errorf("forward target resolution failed")
-	}
-	pinned := make([]string, 0, len(addresses))
-	for _, address := range addresses {
-		ip := address.IP
-		mesh := allowMesh != nil && allowMesh(ip)
-		if address.Zone != "" || (!mesh && (!ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast())) {
-			return nil, errForbiddenForwardTarget
-		}
-		pinned = append(pinned, net.JoinHostPort(ip.String(), port))
-	}
-	return pinned, nil
+	w.stopClose = context.AfterFunc(w.ctx, func() { _ = conn.Close() })
+	return conn, buffer, nil
 }
 
+func (w *deadlineWriter) stop() {
+	if w.stopClose != nil {
+		w.stopClose()
+	}
+}
 func forwardTarget(r *http.Request) (string, error) {
 	u := r.URL
 	if u == nil || u.Scheme != "http" || u.Host == "" || u.Opaque != "" || u.User != nil || u.Fragment != "" {
@@ -97,14 +96,23 @@ func serveForwardHTTP(w http.ResponseWriter, r *http.Request, dial forwardDialer
 				return nil, fmt.Errorf("unexpected proxy target")
 			}
 			conn, err := dial(ctx, target)
-			if err == nil {
-				conn.SetDeadline(time.Now().Add(2 * time.Hour))
+			if err != nil {
+				return nil, err
 			}
-			return conn, err
+			if deadline, ok := r.Context().Deadline(); ok {
+				if err := conn.SetDeadline(deadline); err != nil {
+					conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
 		},
 	}
 	defer transport.CloseIdleConnections()
 	handler := &httputil.ReverseProxy{
+		// ReverseProxy's raw copy/upgrade errors can contain browsing endpoints.
+		// Failures still reach the client via ErrorHandler or connection closure;
+		// never emit those sensitive raw errors into container/journald logs.
 		ErrorLog:  log.New(io.Discard, "", 0),
 		Transport: transport,
 		Rewrite: func(request *httputil.ProxyRequest) {
@@ -115,7 +123,7 @@ func serveForwardHTTP(w http.ResponseWriter, r *http.Request, dial forwardDialer
 			request.Out.Header.Del("Proxy-Connection")
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			if errors.Is(err, errForbiddenForwardTarget) {
+			if errors.Is(err, errForbiddenTarget) {
 				http.Error(w, "forbidden proxy target", http.StatusForbidden)
 				return
 			}

@@ -1,23 +1,33 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
 
 func TestHTTPForwardingRequiresExplicitOptIn(t *testing.T) {
-	t.Setenv("APP_ENV", "development")
-	t.Setenv("VPN_CORE_TOKEN", "fixture-token")
-	t.Setenv("PROXY_ENABLED", "true")
-	t.Setenv("PROXY_SERVER_ID", "a79fe1b8-5924-41e6-9d4e-1203e576103f")
 	for _, tc := range []struct {
 		value string
 		want  bool
-	}{{"", false}, {"false", false}, {"true", true}, {"invalid", false}} {
+	}{{"", false}, {"false", false}, {"true", true}} {
 		t.Run(tc.value, func(t *testing.T) {
-			t.Setenv("PROXY_HTTP_FORWARD_ENABLED", tc.value)
-			cfg := Load()
-			if !cfg.ProxyEnabled || cfg.ProxyHTTPForwardEnabled != tc.want {
-				t.Fatalf("proxy enabled = %v, HTTP forwarding = %v; want true, %v", cfg.ProxyEnabled, cfg.ProxyHTTPForwardEnabled, tc.want)
+			expected := "false"
+			if tc.want {
+				expected = "true"
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLoadAcceptsPublicPKCEClientWithoutSecret$")
+			cmd.Env = append(publicPKCETestEnv(), "PROXY_HTTP_FORWARD_ENABLED="+tc.value, "MIDORIVPN_EXPECT_FORWARD="+expected)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("forwarding opt-in %q failed: %v\n%s", tc.value, err, output)
 			}
 		})
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLoadAcceptsPublicPKCEClientWithoutSecret$")
+	cmd.Env = append(publicPKCETestEnv(), "PROXY_HTTP_FORWARD_ENABLED=invalid")
+	if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "PROXY_HTTP_FORWARD_ENABLED must be a boolean") {
+		t.Fatalf("invalid opt-in did not fail explicitly: %v\n%s", err, output)
 	}
 }
 
@@ -82,6 +92,8 @@ func TestDatabaseURLFromEnvPrefersExplicitURL(t *testing.T) {
 
 func TestDatabaseURLFromPostgresEnv(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
+	t.Setenv("POSTGRES_RUNTIME_USER", "")
+	t.Setenv("POSTGRES_RUNTIME_PASSWORD", "")
 	t.Setenv("POSTGRES_USER", "vpn_user")
 	t.Setenv("POSTGRES_PASSWORD", "vpn_secret")
 	t.Setenv("POSTGRES_HOST", "postgres.internal")
@@ -93,6 +105,38 @@ func TestDatabaseURLFromPostgresEnv(t *testing.T) {
 	want := "postgres://vpn_user:vpn_secret@postgres.internal:15432/vpn_db?sslmode=require"
 	if got != want {
 		t.Fatalf("databaseURLFromEnv() = %q, want %q", got, want)
+	}
+}
+
+func TestDatabaseURLFromDedicatedRuntimeRole(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("POSTGRES_RUNTIME_USER", "vpn_runtime")
+	t.Setenv("POSTGRES_RUNTIME_PASSWORD", "runtime_secret")
+	t.Setenv("POSTGRES_HOST", "pgbouncer.internal")
+	t.Setenv("POSTGRES_PORT", "6432")
+	t.Setenv("POSTGRES_DB", "vpn_db")
+	t.Setenv("POSTGRES_SSLMODE", "require")
+
+	got := databaseURLFromEnv()
+	want := "postgres://vpn_runtime:runtime_secret@pgbouncer.internal:6432/vpn_db?sslmode=require"
+	if got != want {
+		t.Fatalf("databaseURLFromEnv() = %q, want %q", got, want)
+	}
+}
+
+func TestMigrationDatabaseURLFromDedicatedRole(t *testing.T) {
+	t.Setenv("MIGRATION_DATABASE_URL", "")
+	t.Setenv("POSTGRES_MIGRATOR_USER", "vpn_migrator")
+	t.Setenv("POSTGRES_MIGRATOR_PASSWORD", "migration_secret")
+	t.Setenv("POSTGRES_MIGRATION_HOST", "postgres.internal")
+	t.Setenv("POSTGRES_MIGRATION_PORT", "5432")
+	t.Setenv("POSTGRES_DB", "vpn_db")
+	t.Setenv("POSTGRES_MIGRATION_SSLMODE", "verify-full")
+
+	got := MigrationDatabaseURLFromEnv()
+	want := "postgres://vpn_migrator:migration_secret@postgres.internal:5432/vpn_db?sslmode=verify-full"
+	if got != want {
+		t.Fatalf("migrationDatabaseURLFromEnv() = %q, want %q", got, want)
 	}
 }
 
@@ -124,6 +168,129 @@ func TestRedisURLFromRedisEnv(t *testing.T) {
 	}
 }
 
+func TestDatabaseURLFromEnvRemainsDisabledWithoutDatabaseSettings(t *testing.T) {
+	for _, key := range []string{"DATABASE_URL", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_SSLMODE"} {
+		t.Setenv(key, "")
+	}
+	if got := databaseURLFromEnv(); got != "" {
+		t.Fatalf("databaseURLFromEnv() = %q, want disabled", got)
+	}
+}
+
+func TestRedisURLFromEnvRemainsDisabledWithoutRedisSettings(t *testing.T) {
+	for _, key := range []string{"REDIS_URL", "REDIS_PASSWORD", "REDIS_HOST", "REDIS_PORT", "REDIS_DB"} {
+		t.Setenv(key, "")
+	}
+	if got := redisURLFromEnv(); got != "" {
+		t.Fatalf("redisURLFromEnv() = %q, want disabled", got)
+	}
+}
+
+func TestCoreNodeNameRequiresCompleteDNSLabel(t *testing.T) {
+	valid := []string{"a", "node-1", strings.Repeat("a", 63)}
+	for _, name := range valid {
+		if !coreNodeNameRe.MatchString(name) {
+			t.Errorf("valid Core node name %q was rejected", name)
+		}
+	}
+	invalid := []string{"", "node-", "-node", "Node", strings.Repeat("a", 64)}
+	for _, name := range invalid {
+		if coreNodeNameRe.MatchString(name) {
+			t.Errorf("invalid Core node name %q was accepted", name)
+		}
+	}
+}
+
+func TestRequireEnvFailsFastWhenMissing(t *testing.T) {
+	if os.Getenv("MIDORIVPN_REQUIRE_ENV_HELPER") == "1" {
+		_ = requireEnv("MIDORIVPN_REQUIRED_SETTING")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRequireEnvFailsFastWhenMissing")
+	cmd.Env = append(os.Environ(), "MIDORIVPN_REQUIRE_ENV_HELPER=1", "MIDORIVPN_REQUIRED_SETTING=")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("missing required environment variable did not terminate startup")
+	}
+	if !strings.Contains(string(output), "MIDORIVPN_REQUIRED_SETTING is required") {
+		t.Fatalf("missing-variable error is not explicit: %s", output)
+	}
+}
+
+func TestLoadAcceptsPublicPKCEClientWithoutSecret(t *testing.T) {
+	if os.Getenv("MIDORIVPN_PUBLIC_PKCE_HELPER") == "1" {
+		cfg := Load()
+		if cfg.AllowLegacyHMACTransportTokens || cfg.CredentialSigningSecret != "" {
+			t.Fatal("default asymmetric configuration unexpectedly enabled legacy HMAC credentials")
+		}
+		if expected := os.Getenv("MIDORIVPN_EXPECT_FORWARD"); expected != "" && cfg.ProxyHTTPForwardEnabled != (expected == "true") {
+			t.Fatalf("forwarding = %v, expected %s", cfg.ProxyHTTPForwardEnabled, expected)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestLoadAcceptsPublicPKCEClientWithoutSecret")
+	cmd.Env = publicPKCETestEnv()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("public PKCE configuration was rejected: %v\n%s", err, output)
+	}
+}
+
+func publicPKCETestEnv() []string {
+	return append(os.Environ(),
+		"MIDORIVPN_PUBLIC_PKCE_HELPER=1",
+		"APP_ENV=development",
+		"VPN_CORE_PORT=8085",
+		"NODE_AUTHORIZED_KEYS=control=test-public-key",
+		"CONTROL_NODE_ID=control",
+		"CONTROL_NODE_PRIVATE_KEY=test-private-key",
+		"TRANSPORT_TOKEN_ISSUER=https://vpn.example.test",
+		"TRANSPORT_TOKEN_AUTHORIZED_KEYS=control=test-public-key",
+		"ALLOW_LEGACY_HMAC_TRANSPORT_TOKENS=false",
+		"WG_INTERFACE=wgtest0",
+		"WG_PORT=51820",
+		"WG_SUBNET=10.8.0.0/16",
+		"WG_CONFIG_DIR=/tmp/midorivpn-test",
+		"WG_ENDPOINT=vpn.example.test",
+		"CORS_ALLOWED_ORIGINS=https://vpn.example.test",
+		"PUBLIC_BASE_URL=https://vpn.example.test",
+		"EXTENSION_CALLBACK_PATH=/extension/callback",
+		"DATABASE_URL=postgres://user:password@db.example.test:5432/midori?sslmode=require",
+		"CONTROL_DATA_ENCRYPTION_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		"REDIS_URL=redis://:password@redis.example.test:6379/0",
+		"AUTHENTIK_ISSUER=https://accounts.example.test/application/o/midori-vpn",
+		"AUTHENTIK_CLIENT_ID=public-client",
+		"AUTHENTIK_CLIENT_SECRET=",
+		"OAUTH_ALLOWED_REDIRECT_URIS=http://127.0.0.1:7071/oauth/callback",
+		"CONTROL_OAUTH_REDIRECT_URI=https://vpn.example.test/auth/callback",
+		"CORE_TLS_SKIP_VERIFY=false",
+		"CORE_ALLOW_INSECURE_HTTP=false",
+		"RATE_LIMIT_RPS=20",
+		"RATE_LIMIT_BURST=40",
+		"MAX_DEVICES_PER_USER=5",
+		"CONNECT_RATE_LIMIT_RPS=0.5",
+		"CONNECT_RATE_LIMIT_BURST=3",
+		"VPN_DNS=10.8.0.53",
+		"PROXY_ENABLED=false",
+		"PROXY_PORT=8443",
+		"PROXY_MAX_CONNS_PER_USER=20",
+		"PROXY_TLS_ENABLED=false",
+		"PROXY_TLS_TERMINATED_BY_NGINX=false",
+		"PROXY_SERVER_ID=",
+		"WSS_TUNNEL_ENABLED=false",
+		"WSS_TUNNEL_MAX_CLIENTS=100",
+		"MASQUE_ENABLED=false",
+		"MASQUE_PORT=443",
+		"MASQUE_MAX_CLIENTS=100",
+		"WS_MAX_GLOBAL=1000",
+		"WS_MAX_FREE=1",
+		"WS_MAX_BASIC=2",
+		"WS_MAX_MEDIUM=3",
+		"WS_MAX_PRO=5",
+		"WS_MAX_ADMIN=10",
+	)
+}
+
 func TestOriginFromURL(t *testing.T) {
 	got, ok := OriginFromURL("https://vpn.astian.org/extension/callback")
 	if !ok {
@@ -146,10 +313,10 @@ func TestOriginAllowed(t *testing.T) {
 		want    bool
 	}{
 		{name: "exact", origin: "https://vpn.astian.org", allowed: "https://vpn.astian.org", want: true},
-		{name: "legacy desktop", origin: "https://app.astian.org", allowed: "https://vpn.astian.org,https://app.astian.org", want: true},
+		{name: "second explicit origin", origin: "https://desktop.astian.org", allowed: "https://vpn.astian.org,https://desktop.astian.org", want: true},
 		{name: "wildcard", origin: "https://vpn.astian.org", allowed: "https://*.astian.org", want: true},
 		{name: "wrong scheme", origin: "http://vpn.astian.org", allowed: "https://*.astian.org", want: false},
-		{name: "rejected", origin: "https://evil.example", allowed: "https://vpn.astian.org,https://app.astian.org", want: false},
+		{name: "rejected", origin: "https://evil.example", allowed: "https://vpn.astian.org,https://desktop.astian.org", want: false},
 	}
 
 	for _, tt := range tests {

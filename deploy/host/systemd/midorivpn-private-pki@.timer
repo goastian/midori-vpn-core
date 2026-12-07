@@ -1,0 +1,10 @@
+[Unit]
+Description=Check MidoriVPN %i private certificate deadlines daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1800
+Persistent=true
+
+[Install]
+WantedBy=timers.target

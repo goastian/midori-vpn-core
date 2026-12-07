@@ -1,0 +1,26 @@
+[Unit]
+Description=Astian disposable PQ mTLS validation (loopback only)
+
+[Container]
+Image=docker.io/library/nginx:1.31.8-alpine3.24-slim@sha256:4c734d33ee731135dc9f2349914a34551c920f4451fca8bb05bf5880eb9079e8
+ContainerName=astian-pq-lab
+PublishPort=127.0.0.1:2010:8443
+Volume=%h/.config/astian-pq-lab:/lab:ro,Z
+Volume=%h/services/midori-vpn-core/deploy/pki/nginx-lab.conf:/etc/nginx/nginx.conf:ro,Z
+Entrypoint=/usr/sbin/nginx
+Exec=-g "daemon off;"
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=4m
+Tmpfs=/var/cache/nginx:rw,noexec,nosuid,nodev,size=4m
+DropCapability=all
+NoNewPrivileges=true
+PidsLimit=32
+LogDriver=journald
+
+[Service]
+Restart=no
+RuntimeMaxSec=3600
+TimeoutStartSec=60
+
+# Deliberately no [Install]: no boot activation of disposable lab identities.

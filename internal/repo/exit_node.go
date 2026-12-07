@@ -59,7 +59,8 @@ func (r *ExitNodeRepo) RegisterExitNode(ctx context.Context, userID, meshID uuid
 func (r *ExitNodeRepo) DeregisterExitNode(ctx context.Context, userID, meshID uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE mesh_members
-		SET is_exit_node = FALSE, proxy_port = 0, supports_tcp = TRUE, supports_udp = FALSE
+		SET is_exit_node = FALSE, proxy_scheme = '', proxy_port = 0,
+		    supports_tcp = TRUE, supports_udp = FALSE
 		WHERE user_id = $1 AND mesh_id = $2`,
 		userID, meshID)
 	return err
@@ -101,35 +102,39 @@ func (r *ExitNodeRepo) ListExitNodes(ctx context.Context, userID uuid.UUID) ([]E
 	return nodes, rows.Err()
 }
 
-func (r *ExitNodeRepo) ListHTTPExitNodes(ctx context.Context, userID uuid.UUID) ([]ExitNode, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT mm.user_id, mm.mesh_ip, mm.proxy_scheme, mm.proxy_port,
-		       mm.supports_tcp, mm.supports_udp, mm.is_exit_node, mm.joined_at
-		FROM mesh_members mm
-		WHERE mm.is_exit_node = TRUE
-		  AND mm.proxy_scheme = 'http-connect'
-		  AND mm.supports_tcp = TRUE
-		  AND mm.proxy_port > 0
-		  AND mm.mesh_id IN (
-			  SELECT mesh_id FROM mesh_members WHERE user_id = $1
-		  )
-		ORDER BY mm.mesh_ip`,
-		userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+// SetUserExitNode records the exit node selection for a user.
+func (r *ExitNodeRepo) SetUserExitNode(ctx context.Context, userID uuid.UUID, meshIP, proxyScheme string, proxyPort int, supportsTCP, supportsUDP bool) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO user_exit_node (user_id, mesh_ip, proxy_scheme, proxy_port, supports_tcp, supports_udp, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW())
+		ON CONFLICT (user_id)
+		DO UPDATE SET mesh_ip = EXCLUDED.mesh_ip,
+		              proxy_scheme = EXCLUDED.proxy_scheme,
+		              proxy_port = EXCLUDED.proxy_port,
+		              supports_tcp = EXCLUDED.supports_tcp,
+		              supports_udp = EXCLUDED.supports_udp,
+		              updated_at = NOW()`,
+		userID, meshIP, proxyScheme, proxyPort, supportsTCP, supportsUDP)
+	return err
+}
 
-	var nodes []ExitNode
-	for rows.Next() {
-		var n ExitNode
-		if err := rows.Scan(
-			&n.UserID, &n.MeshIP, &n.ProxyScheme, &n.ProxyPort,
-			&n.SupportsTCP, &n.SupportsUDP, &n.IsActive, &n.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		nodes = append(nodes, n)
+// GetUserExitNode returns the exit node selection for a user, or nil if none.
+func (r *ExitNodeRepo) GetUserExitNode(ctx context.Context, userID uuid.UUID) (*UserExitNodeSelection, error) {
+	var s UserExitNodeSelection
+	err := r.pool.QueryRow(ctx, `
+		SELECT user_id, mesh_ip, proxy_scheme, proxy_port, supports_tcp, supports_udp, updated_at
+		FROM user_exit_node
+		WHERE user_id = $1`, userID).
+		Scan(&s.UserID, &s.MeshIP, &s.ProxyScheme, &s.ProxyPort, &s.SupportsTCP, &s.SupportsUDP, &s.UpdatedAt)
+	if err != nil {
+		return nil, err // includes pgx.ErrNoRows
 	}
-	return nodes, rows.Err()
+	return &s, nil
+}
+
+// ClearUserExitNode removes the exit node selection for a user.
+func (r *ExitNodeRepo) ClearUserExitNode(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`DELETE FROM user_exit_node WHERE user_id = $1`, userID)
+	return err
 }

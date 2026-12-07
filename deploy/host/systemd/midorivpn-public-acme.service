@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew only the principal MidoriVPN public TLS certificate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/certbot renew --cert-name midorivpn-principal --non-interactive --quiet --deploy-hook /usr/local/libexec/midorivpn-public-acme-deploy
+ExecStart=/usr/bin/certbot renew --cert-name midorivpn-proxy --non-interactive --quiet --deploy-hook /usr/local/libexec/midorivpn-public-acme-deploy

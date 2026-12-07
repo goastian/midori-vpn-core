@@ -2,6 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -9,17 +12,29 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/goastian/midori-vpn-core/internal/config"
-	"github.com/goastian/midori-vpn-core/internal/crypto"
 	"github.com/goastian/midori-vpn-core/internal/respond"
 	"github.com/goastian/midori-vpn-core/internal/wg"
 )
 
 type Handler struct {
 	cfg *config.Config
-	mgr *wg.Manager
+	mgr peerManager
+}
+
+type peerManager interface {
+	AddPeerWithPSK(string, string, int, string) (string, bool, error)
+	RemovePeer(string, string) error
+	UpdatePeer(string, int) error
+	PeerStats(string) (*wg.PeerInfo, error)
+	ListPeers() ([]wg.PeerInfo, error)
+	ServerStats() (*wg.ServerStatsResponse, error)
 }
 
 func NewHandler(cfg *config.Config, mgr *wg.Manager) *Handler {
+	return newHandler(cfg, mgr)
+}
+
+func newHandler(cfg *config.Config, mgr peerManager) *Handler {
 	return &Handler{cfg: cfg, mgr: mgr}
 }
 
@@ -29,17 +44,28 @@ func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 	respond.JsonOK(w, map[string]string{"status": "ok"}, http.StatusOK)
 }
 
+// EdgeHealth is the minimal public target clients measure before selecting a
+// Core. It deliberately discloses no node, user, capacity, or version data.
+func (h *Handler) EdgeHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // --- Peers ---
 
 type AddPeerRequest struct {
-	PublicKey string `json:"public_key"`
-	Keepalive int    `json:"keepalive"`
+	PublicKey    string `json:"public_key"`
+	PresharedKey string `json:"preshared_key,omitempty"`
+	Keepalive    int    `json:"keepalive"`
+	OperationID  string `json:"operation_id"`
 }
 
 type AddPeerResponse struct {
-	PublicKey string `json:"public_key"`
-	AllowedIP string `json:"allowed_ip"`
-	Endpoint  string `json:"endpoint"`
+	PublicKey   string `json:"public_key"`
+	OperationID string `json:"operation_id"`
+	AllowedIP   string `json:"allowed_ip"`
+	Endpoint    string `json:"endpoint"`
 }
 
 func (h *Handler) AddPeer(w http.ResponseWriter, r *http.Request) {
@@ -58,22 +84,47 @@ func (h *Handler) AddPeer(w http.ResponseWriter, r *http.Request) {
 		req.Keepalive = 25
 	}
 
-	ip, err := h.mgr.AddPeer(req.PublicKey, req.Keepalive)
+	var ip string
+	var created bool
+	var endpoint string
+	mutate := func(endpointHost string, endpointPort int) error {
+		endpoint = ""
+		if endpointHost != "" {
+			endpoint = net.JoinHostPort(endpointHost, strconv.Itoa(endpointPort))
+		}
+		var err error
+		ip, created, err = h.mgr.AddPeerWithPSK(req.PublicKey, req.OperationID, req.Keepalive, req.PresharedKey)
+		return err
+	}
+	var err error
+	if h.cfg.RuntimePolicy != nil {
+		called := false
+		err = h.cfg.RuntimePolicy.WithWireGuardEndpoint(func(host string, port int) error {
+			called = true
+			return mutate(host, port)
+		})
+		if !called {
+			respond.JsonErrorCode(w, "WireGuard is unavailable in signed desired state", "core_desired_state_unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	} else {
+		err = mutate(h.cfg.Endpoint, h.cfg.WGPort)
+	}
 	if err != nil {
-		respond.SafeError(w, "failed to add peer", err, http.StatusInternalServerError)
+		respondPeerMutationError(w, "failed to add peer", err)
 		return
 	}
 
-	endpoint := h.cfg.Endpoint
-	if endpoint != "" {
-		endpoint = endpoint + ":" + strconv.Itoa(h.cfg.WGPort)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
 	}
-
 	respond.JsonOK(w, AddPeerResponse{
-		PublicKey: req.PublicKey,
-		AllowedIP: ip,
-		Endpoint:  endpoint,
-	}, http.StatusCreated)
+		PublicKey:   req.PublicKey,
+		OperationID: req.OperationID,
+		AllowedIP:   ip,
+		Endpoint:    endpoint,
+	}, status)
 }
 
 func (h *Handler) RemovePeer(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +134,14 @@ func (h *Handler) RemovePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.mgr.RemovePeer(pubkey); err != nil {
-		respond.SafeError(w, "failed to remove peer", err, http.StatusInternalServerError)
+	expectedOperationID := r.URL.Query().Get("expected_operation_id")
+	if expectedOperationID == "" {
+		respond.JsonError(w, "expected_operation_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.mgr.RemovePeer(pubkey, expectedOperationID); err != nil {
+		respondPeerMutationError(w, "failed to remove peer", err)
 		return
 	}
 
@@ -114,7 +171,7 @@ func (h *Handler) UpdatePeer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.mgr.UpdatePeer(pubkey, keepalive); err != nil {
-		respond.SafeError(w, "failed to update peer", err, http.StatusInternalServerError)
+		respondPeerMutationError(w, "failed to update peer", err)
 		return
 	}
 
@@ -130,6 +187,14 @@ func (h *Handler) PeerStats(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := h.mgr.PeerStats(pubkey)
 	if err != nil {
+		if errors.Is(err, wg.ErrInvalidPublicKey) {
+			respond.JsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, wg.ErrPeerStateUnavailable) || errors.Is(err, wg.ErrPeerOperationUntracked) {
+			respond.JsonErrorCode(w, "WireGuard peer state is unavailable", "core_peer_state_unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		respond.SafeError(w, "peer not found", err, http.StatusNotFound)
 		return
 	}
@@ -140,23 +205,30 @@ func (h *Handler) PeerStats(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ListPeers(w http.ResponseWriter, r *http.Request) {
 	peers, err := h.mgr.ListPeers()
 	if err != nil {
-		respond.SafeError(w, "failed to list peers", err, http.StatusInternalServerError)
+		slog.Error("failed to list peers", "error", err)
+		respond.JsonErrorCode(w, "WireGuard peer state is unavailable", "core_peer_state_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
 	respond.JsonOK(w, peers, http.StatusOK)
 }
 
-// --- Keypair ---
-
-func (h *Handler) GenerateKeypair(w http.ResponseWriter, r *http.Request) {
-	kp, err := crypto.GenerateKeypair()
-	if err != nil {
-		respond.SafeError(w, "failed to generate keypair", err, http.StatusInternalServerError)
-		return
+func respondPeerMutationError(w http.ResponseWriter, publicMessage string, err error) {
+	switch {
+	case errors.Is(err, wg.ErrInvalidPublicKey),
+		errors.Is(err, wg.ErrInvalidPresharedKey),
+		errors.Is(err, wg.ErrInvalidOperationID),
+		errors.Is(err, wg.ErrInvalidKeepalive):
+		respond.JsonError(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, wg.ErrPeerOperationConflict):
+		respond.JsonErrorCode(w, "peer is owned by another operation", "peer_operation_conflict", http.StatusConflict)
+	case errors.Is(err, wg.ErrPeerCapacityReached):
+		respond.JsonErrorCode(w, "Core node peer capacity is reached", "core_peer_capacity_reached", http.StatusConflict)
+	case errors.Is(err, wg.ErrPeerStateUnavailable), errors.Is(err, wg.ErrPeerOperationUntracked):
+		respond.JsonErrorCode(w, "WireGuard peer state is unavailable", "core_peer_state_unavailable", http.StatusServiceUnavailable)
+	default:
+		respond.SafeError(w, publicMessage, err, http.StatusInternalServerError)
 	}
-
-	respond.JsonOK(w, kp, http.StatusCreated)
 }
 
 // --- Stats ---

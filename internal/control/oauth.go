@@ -4,20 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/goastian/midori-vpn-core/internal/auth"
 	"github.com/goastian/midori-vpn-core/internal/config"
+	"github.com/goastian/midori-vpn-core/internal/httpx"
 	"github.com/goastian/midori-vpn-core/internal/repo"
 	"github.com/goastian/midori-vpn-core/internal/respond"
 )
 
 var authentikTokenExchangeTimeout = 15 * time.Second
+var authentikHTTPClient = httpx.NewClient(15 * time.Second)
 
 const authentikTransientRetryAfterSeconds = 30
 
@@ -25,10 +28,16 @@ type OAuthHandler struct {
 	cfg                     *config.Config
 	allowedOrigins          []string
 	allowedExtensionOrigins []string // nil means TOFU is active (DB-backed allow-list)
-	trustedExt              *repo.TrustedExtensionRepo
+	trustedExt              trustedExtensionStore
 }
 
-func NewOAuthHandler(cfg *config.Config, trustedExt *repo.TrustedExtensionRepo) *OAuthHandler {
+type trustedExtensionStore interface {
+	IsTrusted(context.Context, string) (bool, error)
+	Status(context.Context, string) (repo.ExtensionOriginStatus, error)
+	Register(context.Context, string, *uuid.UUID) error
+}
+
+func NewOAuthHandler(cfg *config.Config, trustedExt trustedExtensionStore) *OAuthHandler {
 	origins := make([]string, 0)
 	for _, o := range strings.Split(cfg.CORSAllowedOrigins, ",") {
 		o = strings.TrimSpace(o)
@@ -77,12 +86,7 @@ func (h *OAuthHandler) csrfCheck(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if !h.isAllowedOrigin(origin) {
-		slog.Warn("[AUTH] CSRF check failed: origin not allowed",
-			"path", r.URL.Path,
-			"origin", origin,
-			"allowed_origins", h.allowedOrigins,
-			"allowed_extension_origins", h.allowedExtensionOrigins,
-		)
+		slog.Warn("[AUTH] CSRF check failed: origin not allowed", "path", r.URL.Path)
 		respond.JsonError(w, "origin not allowed", http.StatusForbidden)
 		return false
 	}
@@ -109,7 +113,7 @@ func (h *OAuthHandler) isAllowedOrigin(origin string) bool {
 					return true
 				}
 			}
-			slog.Warn("extension origin rejected: not in ALLOWED_EXTENSION_ORIGINS", "origin", origin)
+			slog.Warn("extension origin rejected: not in configured allow-list")
 			return false
 		}
 		if h.trustedExt != nil {
@@ -117,15 +121,15 @@ func (h *OAuthHandler) isAllowedOrigin(origin string) bool {
 			defer cancel()
 			ok, err := h.trustedExt.IsTrusted(ctx, origin)
 			if err != nil {
-				slog.Error("trusted extension origin lookup failed", "origin", origin, "error", err)
+				slog.Error("trusted extension origin lookup failed", "error", err)
 				return false
 			}
 			if !ok {
-				slog.Warn("extension origin rejected: not yet registered (TOFU)", "origin", origin)
+				slog.Warn("extension origin rejected: not yet registered")
 			}
 			return ok
 		}
-		slog.Warn("extension origin rejected: no allow-list and no TOFU repo", "origin", origin)
+		slog.Warn("extension origin rejected: no allow-list and no TOFU repository")
 		return false
 	}
 
@@ -150,13 +154,7 @@ func (h *OAuthHandler) isAllowedOrigin(origin string) bool {
 }
 
 func (h *OAuthHandler) OIDCConfig(w http.ResponseWriter, r *http.Request) {
-	slog.Info("[AUTH] OIDCConfig requested",
-		"remote", r.RemoteAddr,
-		"issuer", h.cfg.AuthentikTokenIssuer(),
-		"authorization_url", h.cfg.AuthentikAuthorizationURL(),
-		"token_url", h.cfg.AuthentikTokenURL(),
-		"client_id", h.cfg.AuthentikClientID,
-	)
+	slog.Info("[AUTH] OIDCConfig requested")
 	respond.JsonOK(w, map[string]string{
 		"issuer":                 h.cfg.AuthentikTokenIssuer(),
 		"authorization_endpoint": h.cfg.AuthentikAuthorizationURL(),
@@ -165,6 +163,7 @@ func (h *OAuthHandler) OIDCConfig(w http.ResponseWriter, r *http.Request) {
 		"end_session_endpoint":   h.cfg.AuthentikEndSessionURL(),
 		"jwks_uri":               h.cfg.AuthentikJWKSURL,
 		"client_id":              h.cfg.AuthentikClientID,
+		"redirect_uri":           h.cfg.ControlOAuthRedirectURI,
 	}, http.StatusOK)
 }
 
@@ -210,15 +209,8 @@ func newTokenExchangeError(publicMessage string, statusCode int, retryAfter time
 	}
 }
 
-func (h *OAuthHandler) exchangeAuthentikToken(operation string, form url.Values) (TokenResponse, int, []byte, error) {
+func (h *OAuthHandler) exchangeAuthentikToken(form url.Values) (TokenResponse, int, []byte, error) {
 	tokenURL := h.cfg.AuthentikTokenURL()
-	slog.Info("[AUTH] "+operation+" exchanging with Authentik",
-		"token_url", tokenURL,
-		"client_id", h.cfg.AuthentikClientID,
-		"has_client_secret", h.cfg.AuthentikClientSecret != "",
-	)
-
-	start := time.Now()
 	tokenCtx, tokenCancel := context.WithTimeout(context.Background(), authentikTokenExchangeTimeout)
 	defer tokenCancel()
 
@@ -228,43 +220,50 @@ func (h *OAuthHandler) exchangeAuthentikToken(operation string, form url.Values)
 	}
 	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(tokenReq)
+	resp, err := authentikHTTPClient.Do(tokenReq)
 	if err != nil {
-		slog.Error("[AUTH] "+operation+" Authentik request failed",
-			"error", err,
-			"token_url", tokenURL,
-			"duration_ms", time.Since(start).Milliseconds(),
+		slog.Error("[AUTH] Authentik request failed",
+			"operation", "authentik_token_exchange",
+			"code", "transport_failed",
+			"status", 0,
+			"response_bytes", 0,
 		)
 		return TokenResponse{}, 0, nil, newTokenExchangeError(
 			"auth provider temporarily unavailable; retry later",
 			http.StatusBadGateway,
 			authentikTransientRetryAfterSeconds*time.Second,
-			err,
+			httpx.NewRemoteError("authentik_token_exchange", "transport_failed", 0, 0, err),
 		)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := httpx.ReadBody(resp.Body, httpx.MaxResponseBytes)
 	if err != nil {
-		slog.Error("[AUTH] "+operation+" failed to read Authentik response",
-			"error", err,
+		responseBytes := 0
+		code := "response_read_failed"
+		if errors.Is(err, httpx.ErrResponseTooLarge) {
+			responseBytes = httpx.MaxResponseBytes + 1
+			code = "response_too_large"
+		}
+		slog.Error("[AUTH] failed to read Authentik response",
+			"operation", "authentik_token_exchange",
+			"code", code,
 			"status", resp.StatusCode,
-			"authentik_request_id", resp.Header.Get("X-Authentik-Id"),
-			"duration_ms", time.Since(start).Milliseconds(),
+			"response_bytes", responseBytes,
 		)
 		return TokenResponse{}, resp.StatusCode, nil, newTokenExchangeError(
 			"auth provider temporarily unavailable; retry later",
 			http.StatusBadGateway,
 			authentikTransientRetryAfterSeconds*time.Second,
-			err,
+			httpx.NewRemoteError("authentik_token_exchange", code, resp.StatusCode, responseBytes, err),
 		)
 	}
 
-	slog.Info("[AUTH] "+operation+" Authentik response",
+	slog.Info("[AUTH] Authentik response",
+		"operation", "authentik_token_exchange",
+		"code", "response_received",
 		"status", resp.StatusCode,
-		"body_length", len(body),
-		"authentik_request_id", resp.Header.Get("X-Authentik-Id"),
-		"duration_ms", time.Since(start).Milliseconds(),
+		"response_bytes", len(body),
 	)
 
 	if resp.StatusCode != http.StatusOK {
@@ -285,19 +284,38 @@ func writeTokenExchangeError(w http.ResponseWriter, publicFallback string, err e
 		if exchangeErr.retryAfter > 0 {
 			w.Header().Set("Retry-After", strings.TrimSuffix(exchangeErr.retryAfter.String(), "s"))
 		}
-		respond.JsonError(w, exchangeErr.publicMessage, exchangeErr.statusCode)
+		respond.JsonErrorCode(w, exchangeErr.publicMessage, "auth_provider_unavailable", exchangeErr.statusCode)
 		return
 	}
-	respond.JsonError(w, publicFallback, http.StatusBadGateway)
+	respond.JsonErrorCode(w, publicFallback, "auth_provider_unavailable", http.StatusBadGateway)
+}
+
+func writeAuthProviderRejection(w http.ResponseWriter, status int, body []byte) {
+	if status == http.StatusTooManyRequests {
+		respond.JsonErrorCode(w, "auth provider rate limit exceeded", "auth_provider_rate_limited", status)
+		return
+	}
+	if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
+		respond.JsonErrorCode(w, "auth provider temporarily unavailable; retry later", "auth_provider_unavailable", http.StatusBadGateway)
+		return
+	}
+
+	code := "auth_provider_rejected"
+	var oauthError struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &oauthError) == nil {
+		switch oauthError.Error {
+		case "invalid_grant", "invalid_request", "unauthorized_client", "unsupported_grant_type":
+			code = "oauth_" + oauthError.Error
+		}
+	}
+	respond.JsonErrorCode(w, "auth provider rejected the request", code, status)
 }
 
 func (h *OAuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	slog.Info("[AUTH] Refresh hit", "remote", r.RemoteAddr)
-
-	if !h.csrfCheck(w, r) {
-		slog.Warn("[AUTH] Refresh CSRF check failed")
-		return
-	}
 
 	var req RefreshRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -311,6 +329,13 @@ func (h *OAuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	origin := r.Header.Get("Origin")
+	if origin != "" && !h.isAllowedOrigin(origin) {
+		slog.Warn("[AUTH] Refresh CSRF check failed: origin not allowed")
+		respond.JsonError(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", req.RefreshToken)
@@ -319,18 +344,16 @@ func (h *OAuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		form.Set("client_secret", h.cfg.AuthentikClientSecret)
 	}
 
-	tokenResp, authStatus, body, err := h.exchangeAuthentikToken("Refresh", form)
+	tokenResp, authStatus, body, err := h.exchangeAuthentikToken(form)
 	if err != nil {
-		slog.Error("[AUTH] Refresh token exchange failed", "error", err)
+		slog.Error("[AUTH] Refresh token exchange failed", "operation", "authentik_token_exchange", "code", "exchange_failed", "status", authStatus, "response_bytes", 0)
 		writeTokenExchangeError(w, "token refresh failed", err)
 		return
 	}
 
 	if authStatus != http.StatusOK {
-		slog.Warn("[AUTH] Refresh Authentik returned error", "status", authStatus, "body", string(body))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(authStatus)
-		w.Write(body)
+		slog.Warn("[AUTH] Refresh Authentik returned error", "operation", "authentik_token_exchange", "code", "provider_rejected", "status", authStatus, "response_bytes", len(body))
+		writeAuthProviderRejection(w, authStatus, body)
 		return
 	}
 
@@ -339,13 +362,8 @@ func (h *OAuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
-	slog.Info("[AUTH] Callback hit",
-		"method", r.Method,
-		"path", r.URL.Path,
-		"remote", r.RemoteAddr,
-		"origin", r.Header.Get("Origin"),
-		"referer", r.Header.Get("Referer"),
-	)
+	w.Header().Set("Cache-Control", "no-store")
+	slog.Info("[AUTH] Callback hit", "method", r.Method, "path", r.URL.Path)
 
 	// Read and parse the body first so we can inspect code_verifier before
 	// deciding whether CSRF validation is needed.
@@ -356,11 +374,7 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("[AUTH] Callback parsed request",
-		"code_length", len(req.Code),
-		"redirect_uri", req.RedirectURI,
-		"has_verifier", req.CodeVerifier != "",
-	)
+	slog.Info("[AUTH] Callback parsed request", "has_verifier", req.CodeVerifier != "")
 
 	// When a code_verifier is present the client is using PKCE, which already
 	// binds the token exchange to the original authorization request and
@@ -369,7 +383,17 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	// this endpoint directly.
 	if req.CodeVerifier == "" {
 		if !h.csrfCheck(w, r) {
-			slog.Warn("[AUTH] Callback CSRF check failed", "origin", r.Header.Get("Origin"), "referer", r.Header.Get("Referer"))
+			slog.Warn("[AUTH] Callback CSRF check failed")
+			return
+		}
+	}
+
+	// PKCE permits an unknown extension origin to bootstrap into the TOFU
+	// registry, but it must never bypass a prior administrative revocation.
+	// Enforce this before sending the one-time code to Authentik.
+	if origin := r.Header.Get("Origin"); isExtensionOrigin(origin) {
+		if !h.extensionCallbackOriginAllowed(r.Context(), origin) {
+			respond.JsonError(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
 	}
@@ -381,10 +405,7 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !h.isAllowedRedirectURI(req.RedirectURI) {
-		slog.Warn("[AUTH] Callback redirect_uri not allowed",
-			"redirect_uri", req.RedirectURI,
-			"allowed_origins", h.allowedOrigins,
-		)
+		slog.Warn("[AUTH] Callback redirect_uri not allowed")
 		respond.JsonError(w, "redirect_uri not allowed", http.StatusBadRequest)
 		return
 	}
@@ -401,30 +422,20 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		form.Set("code_verifier", req.CodeVerifier)
 	}
 
-	tokenResp, authStatus, body, err := h.exchangeAuthentikToken("Callback", form)
+	tokenResp, authStatus, body, err := h.exchangeAuthentikToken(form)
 	if err != nil {
-		slog.Error("[AUTH] Callback token exchange failed", "error", err)
+		slog.Error("[AUTH] Callback token exchange failed", "operation", "authentik_token_exchange", "code", "exchange_failed", "status", authStatus, "response_bytes", 0)
 		writeTokenExchangeError(w, "token exchange failed", err)
 		return
 	}
 
 	if authStatus != http.StatusOK {
-		slog.Warn("[AUTH] Callback Authentik returned error",
-			"status", authStatus,
-			"body", string(body),
-		)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(authStatus)
-		w.Write(body)
+		slog.Warn("[AUTH] Callback Authentik returned error", "operation", "authentik_token_exchange", "code", "provider_rejected", "status", authStatus, "response_bytes", len(body))
+		writeAuthProviderRejection(w, authStatus, body)
 		return
 	}
 
-	slog.Info("[AUTH] Callback SUCCESS — tokens obtained",
-		"has_access_token", tokenResp.AccessToken != "",
-		"has_refresh_token", tokenResp.RefreshToken != "",
-		"has_id_token", tokenResp.IDToken != "",
-		"expires_in", tokenResp.ExpiresIn,
-	)
+	slog.Info("[AUTH] Callback SUCCESS")
 
 	// TOFU: register the requesting extension origin once Authentik confirmed
 	// the authorization code. Only runs when ALLOWED_EXTENSION_ORIGINS is empty
@@ -434,10 +445,9 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); isExtensionOrigin(origin) {
 			regCtx, regCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if err := h.trustedExt.Register(regCtx, origin, nil); err != nil {
-				slog.Warn("[AUTH] Callback failed to register trusted extension origin",
-					"origin", origin, "error", err)
+				slog.Warn("[AUTH] Callback failed to register trusted extension origin", "error", err)
 			} else {
-				slog.Info("[AUTH] Callback registered trusted extension origin", "origin", origin)
+				slog.Info("[AUTH] Callback registered trusted extension origin")
 			}
 			regCancel()
 		}
@@ -446,20 +456,44 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	respond.JsonOK(w, tokenResp, http.StatusOK)
 }
 
-// isAllowedRedirectURI checks whether the redirect_uri is explicitly the
-// configured extension callback URL, or its origin matches an allowed CORS
-// origin. The explicit check ensures self-hosted deployments with a custom
-// PUBLIC_BASE_URL that isn't in CORS_ALLOWED_ORIGINS still work.
+func (h *OAuthHandler) extensionCallbackOriginAllowed(ctx context.Context, origin string) bool {
+	if len(h.allowedExtensionOrigins) > 0 {
+		for _, allowed := range h.allowedExtensionOrigins {
+			if origin == allowed {
+				return true
+			}
+		}
+		return false
+	}
+	if h.trustedExt == nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := h.trustedExt.Status(checkCtx, origin)
+	if err != nil {
+		slog.Error("trusted extension origin status lookup failed", "error", err)
+		return false
+	}
+	return status != repo.ExtensionOriginRevoked
+}
+
+// isAllowedRedirectURI accepts only exact callback URIs. OAuth redirect URI
+// validation must not inherit the broader CORS origin policy because doing so
+// would authorize every path hosted on an otherwise trusted origin.
 func (h *OAuthHandler) isAllowedRedirectURI(redirectURI string) bool {
+	if redirectURI == h.cfg.ControlOAuthRedirectURI {
+		return true
+	}
 	if extCB := h.cfg.ExtensionCallbackURL(); extCB != "" && redirectURI == extCB {
 		return true
 	}
-	parsed, err := url.Parse(redirectURI)
-	if err != nil {
-		return false
+	for _, allowed := range strings.Split(h.cfg.OAuthAllowedRedirectURIs, ",") {
+		if redirectURI == strings.TrimSpace(allowed) {
+			return true
+		}
 	}
-	origin := parsed.Scheme + "://" + parsed.Host
-	return h.isAllowedOrigin(origin)
+	return false
 }
 
 // ExtensionCallback serves a minimal HTML page at the configured
@@ -467,6 +501,7 @@ func (h *OAuthHandler) isAllowedRedirectURI(redirectURI string) bool {
 // user authenticates; the extension's background script detects the navigation
 // via webNavigation.onCommitted and exchanges the code for tokens.
 func (h *OAuthHandler) ExtensionCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	slog.Info("[AUTH] ExtensionCallback hit",
 		"remote", r.RemoteAddr,
 		"has_code", r.URL.Query().Get("code") != "",
@@ -521,11 +556,12 @@ type LogoutRequest struct {
 	RefreshToken string `json:"refresh_token,omitempty"`
 }
 
-// Logout invalidates the provided access token from the introspection cache so
-// that it cannot be reused, even within its normal TTL window. It optionally
-// also revokes the refresh token at the Authentik token revocation endpoint.
+// Logout evicts the provided access token from the introspection cache and
+// optionally revokes the refresh token at Authentik. Eviction is not access
+// token revocation: locally validated JWTs can remain valid until expiry.
 // The endpoint is idempotent: unknown or already-invalidated tokens return 200.
 func (h *OAuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	slog.Info("[AUTH] Logout hit", "remote", r.RemoteAddr)
 
 	if !h.csrfCheck(w, r) {
@@ -547,11 +583,11 @@ func (h *OAuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Best-effort revocation at Authentik (refresh token).
-	// Failures are logged but do not affect the 200 response — the local cache
-	// invalidation above is sufficient for same-node protection.
+	// Failures are logged but do not affect the 200 response. The client must
+	// discard its local credentials regardless of provider availability.
 	if req.RefreshToken != "" && h.cfg.AuthentikClientID != "" {
 		go func() {
-			revokeURL := strings.TrimRight(h.cfg.AuthentikIssuer, "/") + "/application/o/revoke-token/"
+			revokeURL := h.cfg.AuthentikOrigin() + "/application/o/revoke/"
 			form := url.Values{}
 			form.Set("token", req.RefreshToken)
 			form.Set("token_type_hint", "refresh_token")
@@ -567,13 +603,18 @@ func (h *OAuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			revokeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			resp, err := http.DefaultClient.Do(revokeReq)
+			resp, err := authentikHTTPClient.Do(revokeReq)
 			if err != nil {
-				slog.Warn("[AUTH] Logout revocation request failed", "error", err)
+				slog.Warn("[AUTH] Logout revocation request failed", "operation", "authentik_token_revocation", "code", "transport_failed")
 				return
 			}
 			resp.Body.Close()
-			slog.Info("[AUTH] Logout refresh token revocation", "status", resp.StatusCode)
+			if resp.StatusCode != http.StatusOK {
+				slog.Warn("[AUTH] Logout refresh token revocation rejected",
+					"operation", "authentik_token_revocation", "code", "provider_rejected", "status", resp.StatusCode)
+				return
+			}
+			slog.Info("[AUTH] Logout refresh token revocation accepted", "status", resp.StatusCode)
 		}()
 	}
 

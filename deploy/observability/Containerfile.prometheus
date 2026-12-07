@@ -1,0 +1,34 @@
+ARG SOURCE_DATE_EPOCH=0
+FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS source
+RUN apk add --no-cache git
+WORKDIR /src
+RUN git init && git remote add origin https://github.com/prometheus/prometheus.git && \
+    git fetch --depth 1 origin e2e28adeee2c5883d000fc82aca6008cfbf7e96d && \
+    git checkout --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = e2e28adeee2c5883d000fc82aca6008cfbf7e96d
+
+FROM docker.io/library/node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS ui
+RUN apk add --no-cache bash && npm install --global pnpm@12.26.0
+COPY --from=source /src /src
+WORKDIR /src/web/ui
+RUN pnpm install --frozen-lockfile && \
+    (cd react-app && pnpm install --frozen-lockfile) && pnpm run build
+
+FROM source AS builder
+RUN apk add --no-cache make bash gzip
+COPY --from=ui /src/web/ui/static /src/web/ui/static
+# This is the only module override, fixing CVE-2026-78661. Source/tests are
+# upstream and intact. Build the UI too; never turn off builtinassets to pass.
+RUN go get golang.org/x/net@v0.62.0 && \
+    SKIP_UI_BUILD=true make assets-compress && \
+    go test -count=1 -timeout=10m ./config ./promql/parser ./web/api/v1
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -tags=netgo,builtinassets \
+    -ldflags="-s -w -X github.com/prometheus/common/version.Version=3.16.0-astian.1 -X github.com/prometheus/common/version.Revision=e2e28adeee2c5883d000fc82aca6008cfbf7e96d" \
+    -o /out/prometheus ./cmd/prometheus && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -tags=netgo,builtinassets \
+    -ldflags="-s -w -X github.com/prometheus/common/version.Version=3.16.0-astian.1 -X github.com/prometheus/common/version.Revision=e2e28adeee2c5883d000fc82aca6008cfbf7e96d" \
+    -o /out/promtool ./cmd/promtool
+
+FROM docker.io/prom/prometheus:v3.16.0@sha256:89c1a644817e9ad70fa2af76c84898e327c1de7063735f962e8313b1e28672c3
+COPY --from=builder --chmod=0755 /out/prometheus /bin/prometheus
+COPY --from=builder --chmod=0755 /out/promtool /bin/promtool

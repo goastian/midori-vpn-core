@@ -1,0 +1,77 @@
+name: Publish - pinned 2.0.0 runtime support
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Type PUBLISH_PATCHED_2.0.0_RUNTIME_SUPPORT
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: midorivpn-2.0.0-runtime-support
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'goastian/midori-vpn-core-dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [core]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: 1
+    steps:
+      - name: Require explicit immutable operational publication
+        env:
+          ENABLED: ${{ vars.MIDORIVPN_PRIVATE_CANDIDATE_ENABLED }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -Eeuo pipefail
+          test "$ENABLED" = true
+          test "$GITHUB_REF" = refs/tags/core-proxy-device-revocation-2.0.0-ops.4
+          test "$CONFIRMATION" = PUBLISH_PATCHED_2.0.0_RUNTIME_SUPPORT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: buildx
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              gc = true
+              reservedSpace = "2GB"
+              maxUsedSpace = "8GB"
+              minFreeSpace = "8GB"
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Reproduce, scan, publish, sign and verify one exact support image
+        env:
+          GH_TOKEN: ${{ secrets.MIDORIVPN_RELEASE_READ_TOKEN }}
+          COMPONENT: ${{ matrix.component }}
+          RUNTIME_SUPPORT_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: bash scripts/release/publish-runtime-support.sh "$COMPONENT"
+      - name: Retain component evidence, including failures without deployment approval
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-2.0.0-${{ matrix.component }}-evidence
+          path: dist-runtime/
+          if-no-files-found: warn
+          retention-days: 30

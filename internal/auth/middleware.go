@@ -2,17 +2,19 @@ package auth
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 
 	"github.com/goastian/midori-vpn-core/internal/config"
 	"github.com/goastian/midori-vpn-core/internal/models"
 	"github.com/goastian/midori-vpn-core/internal/repo"
+	"github.com/goastian/midori-vpn-core/internal/respond"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -39,20 +41,16 @@ func JWTMiddleware(cfg *config.Config, pool *pgxpool.Pool, jwks *JWKSProvider) f
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
-				http.Error(w, `{"ok":false,"error":"missing Authorization header"}`, http.StatusUnauthorized)
+				respond.JsonError(w, "missing Authorization header", http.StatusUnauthorized)
 				return
 			}
 
 			scheme, tokenStr, found := strings.Cut(authHeader, " ")
 			if !found || !strings.EqualFold(scheme, "bearer") || strings.TrimSpace(tokenStr) == "" {
-				http.Error(w, `{"ok":false,"error":"invalid Authorization format"}`, http.StatusUnauthorized)
+				respond.JsonError(w, "invalid Authorization format", http.StatusUnauthorized)
 				return
 			}
 			tokenStr = strings.TrimSpace(tokenStr)
-			if strings.HasPrefix(tokenStr, "mpx_") {
-				http.Error(w, `{"ok":false,"error":"proxy credentials cannot authorize control requests"}`, http.StatusUnauthorized)
-				return
-			}
 			tokenKind := "jwt"
 			if isJWE(tokenStr) {
 				tokenKind = "jwe"
@@ -78,17 +76,16 @@ func JWTMiddleware(cfg *config.Config, pool *pgxpool.Pool, jwks *JWKSProvider) f
 						"path", r.URL.Path,
 						"method", r.Method,
 						"remote", r.RemoteAddr,
-						"error", intErr,
+						"code", "introspection_failed",
 					)
-					http.Error(w, `{"ok":false,"error":"invalid token"}`, http.StatusUnauthorized)
+					respond.JsonError(w, "invalid token", http.StatusUnauthorized)
 					return
 				}
 				if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
 					slog.Warn("JWE introspection issuer mismatch",
-						"got", claims.Iss,
-						"expected", cfg.AuthentikTokenIssuer(),
+						"code", "issuer_mismatch",
 					)
-					http.Error(w, `{"ok":false,"error":"invalid token issuer"}`, http.StatusUnauthorized)
+					respond.JsonError(w, "invalid token issuer", http.StatusUnauthorized)
 					return
 				}
 				sub = claims.Sub
@@ -108,7 +105,7 @@ func JWTMiddleware(cfg *config.Config, pool *pgxpool.Pool, jwks *JWKSProvider) f
 						"path", r.URL.Path,
 						"method", r.Method,
 						"remote", r.RemoteAddr,
-						"error", err,
+						"code", "jwt_validation_failed",
 					)
 					claims, intErr := IntrospectTokenCached(cfg, tokenStr)
 					if intErr != nil {
@@ -116,38 +113,48 @@ func JWTMiddleware(cfg *config.Config, pool *pgxpool.Pool, jwks *JWKSProvider) f
 							"path", r.URL.Path,
 							"method", r.Method,
 							"remote", r.RemoteAddr,
-							"error", intErr,
+							"code", "introspection_failed",
 						)
-						http.Error(w, `{"ok":false,"error":"invalid token"}`, http.StatusUnauthorized)
+						respond.JsonError(w, "invalid token", http.StatusUnauthorized)
 						return
 					}
 					if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
-						http.Error(w, `{"ok":false,"error":"invalid token issuer"}`, http.StatusUnauthorized)
+						respond.JsonError(w, "invalid token issuer", http.StatusUnauthorized)
 						return
 					}
 					sub = claims.Sub
 					email = claims.Email
 					groups = introspectionGroups(claims.Groups)
 				} else {
-					if !sameIssuer(token.Issuer(), cfg.AuthentikTokenIssuer()) {
-						http.Error(w, `{"ok":false,"error":"invalid token issuer"}`, http.StatusUnauthorized)
+					iss, _ := token.Issuer()
+					if !sameIssuer(iss, cfg.AuthentikTokenIssuer()) {
+						respond.JsonError(w, "invalid token issuer", http.StatusUnauthorized)
 						return
 					}
-					sub = token.Subject()
+					audience, _ := token.Audience()
+					if !audienceMatches(audience, cfg.AuthentikClientID) {
+						respond.JsonError(w, "invalid token audience", http.StatusUnauthorized)
+						return
+					}
+					sub, _ = token.Subject()
 					email = getStringClaim(token, "email")
 					groups = getStringSliceClaim(token, "groups")
 				}
 			}
 
 			if sub == "" {
-				http.Error(w, `{"ok":false,"error":"missing sub claim"}`, http.StatusUnauthorized)
+				respond.JsonError(w, "missing sub claim", http.StatusUnauthorized)
+				return
+			}
+			if !slices.Contains(groups, "vpn-users") {
+				respond.JsonError(w, "VPN access required", http.StatusForbidden)
 				return
 			}
 
 			user, err := userRepo.UpsertByAuthentikUID(r.Context(), sub, email, groups)
 			if err != nil {
 				slog.Error("JIT provisioning error", "sub", sub, "error", err)
-				http.Error(w, `{"ok":false,"error":"user provisioning failed"}`, http.StatusInternalServerError)
+				respond.JsonError(w, "user provisioning failed", http.StatusInternalServerError)
 				return
 			}
 
@@ -170,79 +177,35 @@ func GetUser(r *http.Request) *models.User {
 }
 
 func getStringClaim(token jwt.Token, key string) string {
-	val, ok := token.Get(key)
-	if !ok {
-		return ""
+	var s string
+	if err := token.Get(key, &s); err == nil {
+		return s
 	}
-	s, ok := val.(string)
-	if !ok {
-		return ""
-	}
-	return s
+	return ""
 }
 
 func getStringSliceClaim(token jwt.Token, key string) []string {
-	val, ok := token.Get(key)
-	if !ok {
-		return nil
+	var slice []string
+	if err := token.Get(key, &slice); err == nil {
+		return slice
 	}
-
-	switch v := val.(type) {
-	case []interface{}:
-		result := make([]string, 0, len(v))
-		for _, item := range v {
+	var ifaceSlice []interface{}
+	if err := token.Get(key, &ifaceSlice); err == nil {
+		result := make([]string, 0, len(ifaceSlice))
+		for _, item := range ifaceSlice {
 			if s, ok := item.(string); ok {
 				result = append(result, s)
 			}
 		}
 		return result
-	case []string:
-		return v
-	default:
-		return nil
 	}
+	return nil
 }
 
-// ValidateTokenOnly checks if a JWT is valid without extracting user info.
-// Used for WebSocket authentication via query parameter.
+// ValidateTokenOnly validates the identity and VPN admission without returning claims.
 func ValidateTokenOnly(cfg *config.Config, jwks *JWKSProvider, tokenStr string) bool {
-	if strings.HasPrefix(tokenStr, "mpx_") {
-		return false
-	}
-	if isJWE(tokenStr) {
-		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
-		if intErr != nil {
-			slog.Warn("WS JWE introspection failed", "introspection_error", intErr)
-			return false
-		}
-		if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
-			return false
-		}
-		return claims.Sub != ""
-	}
-
-	keySet := jwks.KeySet()
-	token, err := jwt.Parse(
-		[]byte(tokenStr),
-		jwt.WithKeySet(keySet),
-		jwt.WithValidate(true),
-		jwt.WithAcceptableSkew(30*time.Second),
-	)
-	if err != nil {
-		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
-		if intErr != nil {
-			slog.Warn("WS JWT validation/introspection failed", "jwt_error", err, "introspection_error", intErr)
-			return false
-		}
-		if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
-			return false
-		}
-		return claims.Sub != ""
-	}
-	if !sameIssuer(token.Issuer(), cfg.AuthentikTokenIssuer()) {
-		return false
-	}
-	return true
+	_, err := ValidateTokenAndExtractClaims(cfg, jwks, tokenStr)
+	return err == nil
 }
 
 // WSClaims holds the subset of JWT claims needed for WebSocket authorization.
@@ -251,25 +214,26 @@ type WSClaims struct {
 	Groups  []string
 }
 
-// ValidateTokenAndExtractClaims validates a JWT and returns the subject and groups.
+// ValidateTokenAndExtractClaims validates the token and VPN admission before returning claims.
 func ValidateTokenAndExtractClaims(cfg *config.Config, jwks *JWKSProvider, tokenStr string) (*WSClaims, error) {
-	if strings.HasPrefix(tokenStr, "mpx_") {
-		return nil, fmt.Errorf("proxy credentials cannot authorize WebSocket requests")
-	}
 	if isJWE(tokenStr) {
 		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
 		if intErr != nil {
-			return nil, fmt.Errorf("jwe introspection failed: %w", intErr)
+			return nil, errors.New("token introspection failed")
 		}
 		if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
-			return nil, fmt.Errorf("invalid issuer: %s", claims.Iss)
+			return nil, errors.New("invalid token issuer")
 		}
 		if claims.Sub == "" {
-			return nil, fmt.Errorf("missing sub claim")
+			return nil, errors.New("missing sub claim")
+		}
+		groups := introspectionGroups(claims.Groups)
+		if !slices.Contains(groups, "vpn-users") {
+			return nil, errors.New("VPN access required")
 		}
 		return &WSClaims{
 			Subject: claims.Sub,
-			Groups:  introspectionGroups(claims.Groups),
+			Groups:  groups,
 		}, nil
 	}
 
@@ -283,28 +247,41 @@ func ValidateTokenAndExtractClaims(cfg *config.Config, jwks *JWKSProvider, token
 	if err != nil {
 		claims, intErr := IntrospectTokenCached(cfg, tokenStr)
 		if intErr != nil {
-			return nil, fmt.Errorf("jwt parse failed: %w; introspection failed: %v", err, intErr)
+			return nil, errors.New("token validation failed")
 		}
 		if claims.Iss != "" && !sameIssuer(claims.Iss, cfg.AuthentikTokenIssuer()) {
-			return nil, fmt.Errorf("invalid issuer: %s", claims.Iss)
+			return nil, errors.New("invalid token issuer")
 		}
 		if claims.Sub == "" {
-			return nil, fmt.Errorf("missing sub claim")
+			return nil, errors.New("missing sub claim")
+		}
+		groups := introspectionGroups(claims.Groups)
+		if !slices.Contains(groups, "vpn-users") {
+			return nil, errors.New("VPN access required")
 		}
 		return &WSClaims{
 			Subject: claims.Sub,
-			Groups:  introspectionGroups(claims.Groups),
+			Groups:  groups,
 		}, nil
 	}
-	if !sameIssuer(token.Issuer(), cfg.AuthentikTokenIssuer()) {
-		return nil, fmt.Errorf("invalid issuer: %s", token.Issuer())
+	iss, _ := token.Issuer()
+	if !sameIssuer(iss, cfg.AuthentikTokenIssuer()) {
+		return nil, errors.New("invalid token issuer")
 	}
-	sub := token.Subject()
+	audience, _ := token.Audience()
+	if !audienceMatches(audience, cfg.AuthentikClientID) {
+		return nil, errors.New("invalid token audience")
+	}
+	sub, _ := token.Subject()
 	if sub == "" {
-		return nil, fmt.Errorf("missing sub claim")
+		return nil, errors.New("missing sub claim")
+	}
+	groups := getStringSliceClaim(token, "groups")
+	if !slices.Contains(groups, "vpn-users") {
+		return nil, errors.New("VPN access required")
 	}
 	return &WSClaims{
 		Subject: sub,
-		Groups:  getStringSliceClaim(token, "groups"),
+		Groups:  groups,
 	}, nil
 }

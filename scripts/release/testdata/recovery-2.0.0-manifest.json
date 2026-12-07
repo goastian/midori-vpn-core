@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "product_version": "2.0.0",
+  "release_version": "2.0.0",
+  "git_tag": "v2.0.0",
+  "source_date_epoch": 1796449507,
+  "repositories": [
+    {
+      "component": "core",
+      "repository": "goastian/midori-vpn-core-dev",
+      "tag": "v2.0.0",
+      "commit": "a372f8192702b5cdae27ed141b0574d139c37cf9",
+      "tagger_epoch": 1796481196
+    },
+    {
+      "component": "control",
+      "repository": "goastian/midori-vpn-control-dev",
+      "tag": "v2.0.0",
+      "commit": "f3787766a0b7dc455333a29bc799adb7e37bce20",
+      "tagger_epoch": 1796481196
+    },
+    {
+      "component": "desktop",
+      "repository": "goastian/midori-vpn-desktop-dev",
+      "tag": "v2.0.0",
+      "commit": "d074a9be7863fb2390081e2f7d04138511e3c780",
+      "tagger_epoch": 1796481197
+    },
+    {
+      "component": "extension",
+      "repository": "goastian/midorivpn-extension-dev",
+      "tag": "v2.0.0",
+      "commit": "e6e5bf779fa1380bf7d4b46e51ea4b3e14dca0a6",
+      "tagger_epoch": 1796481198
+    }
+  ]
+}

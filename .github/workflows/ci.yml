@@ -1,0 +1,89 @@
+name: CI - Core Server
+
+on:
+  push:
+    branches: [ main, dev ]
+  pull_request:
+    branches: [ main, dev ]
+
+jobs:
+  test:
+    name: Test & Quality Check
+    runs-on: ubuntu-24.04
+    env:
+      TEST_DATABASE_URL: postgres://midori:midori-test-only@127.0.0.1:5432/midori_vpn?sslmode=disable
+      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    services:
+      postgres:
+        image: postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
+        env:
+          POSTGRES_USER: midori
+          POSTGRES_PASSWORD: midori-test-only
+          POSTGRES_DB: midori_vpn
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U midori -d midori_vpn"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Validate provider-local free admission claims
+        run: python3 deploy/authentik/test_profile.py
+
+      - name: Validate scoped management sidecar configuration and PKI boundaries
+        run: |
+          python3 -B -m unittest discover -s deploy/host -p test_render_management_sidecars.py -v
+          python3 -B -m unittest discover -s deploy/pki -p test_local_management.py -v
+          python3 -B -m unittest discover -s deploy/pki -p test_observability.py -v
+
+      - name: Validate immutable 2.0.0 recovery authorization without registry access
+        run: bash scripts/release/test-recovery-2.0.0.sh
+
+      - name: Reject unauthorized runtime-support publication without registry access
+        run: bash scripts/release/test-runtime-support-guards.sh
+
+      - name: Run Go Vet
+        run: go vet ./cmd/... ./internal/...
+
+      - name: Run Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./cmd/... ./internal/...
+
+      - name: Run Govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./cmd/... ./internal/...
+
+      - name: Run unit and integration tests with Race Detector
+        run: |
+          set -euo pipefail
+          go test -json -race ./cmd/... ./internal/... | tee "$RUNNER_TEMP/core-tests.jsonl"
+          jq -e -s '
+            any(.[]; .Package == "github.com/goastian/midori-vpn-core/internal/repo" and .Action == "pass" and has("Test")) and
+            any(.[]; .Package == "github.com/goastian/midori-vpn-core/internal/control" and .Action == "pass" and has("Test")) and
+            all(.[]; .Action != "skip" or
+              (.Package != "github.com/goastian/midori-vpn-core/internal/repo" and
+               .Package != "github.com/goastian/midori-vpn-core/internal/control"))
+          ' "$RUNNER_TEMP/core-tests.jsonl"
+
+      - name: Build binary check
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -v -o /tmp/vpn-core ./cmd/vpn-core

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/goastian/midori-vpn-core/internal/config"
 )
 
 func TestForwardTarget(t *testing.T) {
@@ -44,47 +46,46 @@ func TestForwardTarget(t *testing.T) {
 }
 
 type staticForwardResolver struct {
-	ips []net.IPAddr
+	ips []net.IP
 	err error
 }
 
-func (r staticForwardResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+func (r staticForwardResolver) LookupIP(context.Context, string, string) ([]net.IP, error) {
 	return r.ips, r.err
 }
 
 func TestForwardResolutionRejectsPrivateOrMixedAnswers(t *testing.T) {
 	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fc00::1", "fe80::1", "0.0.0.0", "224.0.0.1", "ff02::1"} {
 		t.Run(ip, func(t *testing.T) {
-			resolver := staticForwardResolver{ips: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP(ip)}}}
-			_, err := resolveForwardAddresses(context.Background(), "example.com:80", resolver, nil)
-			if !errors.Is(err, errForbiddenForwardTarget) {
+			s := New(&config.Config{}, nil)
+			s.resolver = staticForwardResolver{ips: []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP(ip)}}
+			_, err := s.dialForwardTarget(context.Background(), "unused", "example.com:80")
+			if !errors.Is(err, errForbiddenTarget) {
 				t.Fatalf("expected forbidden target for %s, got %v", ip, err)
 			}
 		})
 	}
 }
 
-func TestForwardResolutionPinsIPsAndRetainsExplicitMeshPolicy(t *testing.T) {
-	resolver := staticForwardResolver{ips: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}
-	got, err := resolveForwardAddresses(context.Background(), "example.com:8080", resolver, nil)
+func TestForwardResolutionPinsIPsWithoutMeshException(t *testing.T) {
+	s := New(&config.Config{}, nil)
+	s.resolver = staticForwardResolver{ips: []net.IP{net.ParseIP("93.184.216.34")}}
+	got, err := s.resolvePublicTargets(context.Background(), "example.com:8080")
 	if err != nil || len(got) != 1 || got[0] != "93.184.216.34:8080" {
 		t.Fatalf("expected a pinned IP, got %v, %v", got, err)
 	}
-	resolver.ips = []net.IPAddr{{IP: net.ParseIP("10.200.0.7")}}
-	if _, err := resolveForwardAddresses(context.Background(), "mesh.example:80", resolver, nil); !errors.Is(err, errForbiddenForwardTarget) {
+	s.resolver = staticForwardResolver{ips: []net.IP{net.ParseIP("10.200.0.7")}}
+	if _, err := s.dialForwardTarget(context.Background(), "unused", "mesh.example:80"); !errors.Is(err, errForbiddenTarget) {
 		t.Fatalf("mesh was implicitly allowed: %v", err)
 	}
-	allowed := func(ip net.IP) bool { return ip.Equal(net.ParseIP("10.200.0.7")) }
-	if _, err := resolveForwardAddresses(context.Background(), "mesh.example:80", resolver, allowed); err != nil {
-		t.Fatal(err)
-	}
 	for _, host := range []string{"localhost:80", "LOCALHOST.:80", "host.local:80", "host.localhost:80"} {
-		if _, err := resolveForwardAddresses(context.Background(), host, resolver, allowed); !errors.Is(err, errForbiddenForwardTarget) {
+		if _, err := s.dialForwardTarget(context.Background(), "unused", host); !errors.Is(err, errForbiddenTarget) {
 			t.Fatalf("accepted private hostname %s", host)
 		}
 	}
 	for _, resolver := range []staticForwardResolver{{}, {err: errors.New("DNS unavailable")}} {
-		if _, err := resolveForwardAddresses(context.Background(), "example.com:80", resolver, nil); err == nil {
+		s.resolver = resolver
+		if _, err := s.dialForwardTarget(context.Background(), "unused", "example.com:80"); err == nil {
 			t.Fatal("resolution failure was accepted")
 		}
 	}
@@ -179,7 +180,7 @@ func TestForwardHTTPRejectsInvalidTargetsAndUnavailableUpstream(t *testing.T) {
 	}{
 		{"/relative", nil, http.StatusBadRequest},
 		{"https://example.com/", nil, http.StatusBadRequest},
-		{"http://example.com/", errForbiddenForwardTarget, http.StatusForbidden},
+		{"http://example.com/", errForbiddenTarget, http.StatusForbidden},
 		{"http://example.com/", errors.New("upstream unavailable"), http.StatusBadGateway},
 	} {
 		t.Run(tc.uri+http.StatusText(tc.code), func(t *testing.T) {

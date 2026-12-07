@@ -1,0 +1,39 @@
+worker_processes 1;
+master_process off;
+user root root;
+pid /tmp/nginx.pid;
+error_log /dev/stderr info;
+events { worker_connections 64; }
+http {
+    access_log off;
+    server_tokens off;
+    client_max_body_size 1k;
+    keepalive_timeout 5s;
+    map $ssl_client_serial $peer_identity {
+        default 0;
+        "__PEER_SERIAL__" 1;
+    }
+    server {
+        listen 8443 ssl;
+        server_name localhost;
+        ssl_certificate /lab/server.crt;
+        ssl_certificate_key /lab/server.key;
+        ssl_password_file /lab/LAB-ONLY-password.txt;
+        ssl_client_certificate /lab/root.crt;
+        ssl_verify_client on;
+        ssl_verify_depth 1;
+        ssl_protocols TLSv1.3;
+        ssl_ecdh_curve X25519MLKEM768;
+        ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384;
+        ssl_session_tickets off;
+        ssl_session_cache off;
+        if ($peer_identity = 0) { return 403; }
+        location = /pq-lab/ {
+            if ($request_method != GET) { return 405; }
+            default_type text/plain;
+            add_header Cache-Control no-store always;
+            return 200 "Astian disposable PQ mTLS lab\nremote_protocol=$ssl_protocol remote_group=$ssl_curve remote_cipher=$ssl_cipher\n";
+        }
+        location / { return 404; }
+    }
+}

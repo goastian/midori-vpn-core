@@ -1,0 +1,34 @@
+ARG SOURCE_DATE_EPOCH=0
+FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder
+RUN apk add --no-cache make git build-base
+WORKDIR /src
+RUN git init && git remote add origin https://github.com/grafana/grafana.git && \
+    git fetch --depth 1 origin b8e90ef2a99c8629339e7233a7a813456d87c075 && \
+    git checkout --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = b8e90ef2a99c8629339e7233a7a813456d87c075
+# Backport only the logger adapter from a pinned upstream commit. Verify its
+# full bytes, rather than maintaining a hand-edited vendored implementation.
+RUN git fetch --depth 1 origin a3111f0d76ba711c7c0bbeab9dc3cdad22ce1199 && \
+    git show FETCH_HEAD:pkg/services/authz/zanzana/logger/logger.go > pkg/services/authz/zanzana/logger/logger.go && \
+    echo '1b7d728d653cba05c0d1d904de8ab2d785beb858e0d62951f212ca0945c9dcb2  pkg/services/authz/zanzana/logger/logger.go' | sha256sum -c - && \
+    go get github.com/openfga/openfga@v1.23.0 && \
+    go test -count=1 -timeout=10m ./pkg/services/authz/... && \
+    echo '0ca298bdba4080281312577b295c7c263f734100d5134b89f8fb84b14c088f9e  go.mod' | sha256sum -c -
+RUN CGO_ENABLED=0 COMMIT_SHA=b8e90ef2a99c8629339e7233a7a813456d87c075 \
+    BUILD_BRANCH=v13.3.2-security SOURCE_DATE_EPOCH=1795543051 \
+    make build-go GO_BUILD_TAGS=oss WIRE_TAGS=oss
+
+# Preserve the official Prometheus plugin as well as frontend assets.
+# Slim omits ALL bundled datasources; without this copy queries return 404.
+FROM docker.io/grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101 AS plugins
+
+# MidoriVPN does not use Loki, tracing or profiling. This is a purpose-scoped
+# distribution, not scanner exclusions; datasource/dashboard tests are required.
+FROM docker.io/grafana/grafana:13.3.2-slim@sha256:6d1a22df341862589a70b247e1762db3f63148d060247b13aca7af0ec991feaa
+USER 0
+RUN apk add --no-cache \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 && : > /var/log/apk.log
+COPY --from=builder --chmod=0755 /src/bin/linux/amd64/grafana /usr/share/grafana/bin/grafana
+COPY --from=plugins /usr/share/grafana/data/plugins-bundled/prometheus /usr/share/grafana/data/plugins-bundled/prometheus
+USER 472

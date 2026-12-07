@@ -1,0 +1,2644 @@
+openapi: 3.1.0
+info:
+  title: MidoriVPN Core and Control API
+  version: 2.0.0
+  summary: Executable HTTP contract for the MidoriVPN 2.0 Core service.
+  description: |
+    Contract for the Core node plane, OAuth exchange, user Control API,
+    administration API, PKI resources, tunnel upgrade, and Control WebSocket.
+    Some operations are enabled only in the principal deployment profile or
+    when their transport/PKI capability is configured.
+  license:
+    name: GNU Affero General Public License v3.0
+    identifier: AGPL-3.0-or-later
+servers:
+  - url: /
+    description: Same-origin API behind the deployment TLS reverse proxy.
+security:
+  - BearerAuth: []
+tags:
+  - {name: Health, description: 'Public liveness and readiness signals plus authenticated dependency health.'}
+  - {name: Infrastructure, description: 'Operational infrastructure observations exposed to authorized administrators.'}
+  - {name: Node plane, description: 'Signed Core-node enrollment, desired state, peer lifecycle, and statistics.'}
+  - {name: OAuth, description: 'Public OIDC discovery and browser or native-client token lifecycle operations.'}
+  - {name: PKI, description: 'Client-certificate enrollment, revocation, and public CA or CRL resources.'}
+  - {name: Profile, description: 'Authenticated user identity, quota, dashboard, and audit information.'}
+  - {name: Credentials, description: 'Short-lived scoped credentials for proxy and tunnel transports.'}
+  - {name: Servers, description: 'Available VPN servers and their observed reachability.'}
+  - {name: Connections, description: 'Persistent devices, active connections, session history, and tunnel upgrades.'}
+  - {name: Mesh, description: 'User mesh membership, node activation, invitations, and exit-node selection.'}
+  - {name: Administration, description: 'Privileged user, server, node, cluster, peer, mesh, and audit operations.'}
+  - {name: Realtime, description: 'WebSocket upgrades for live Control statistics and WSS tunnel traffic.'}
+
+paths:
+  /api/v1/billing/notifications:
+    post:
+      operationId: refreshPaymentEntitlements
+      tags: [Profile]
+      security: []
+      summary: Signed Payments invalidation hint; never grants access from event data.
+      description: |
+        Principal only. Requires HMAC-SHA256 using ASTIAN_PAYMENT_WEBHOOK_SECRET.
+        Sign the exact UTF-8 bytes of `v1\n{timestamp}\n{event_id}\n{body}`.
+        Timestamps have a five-minute tolerance. Repeated hints are idempotent:
+        current authoritative entitlements are fetched again, not replayed.
+      parameters:
+        - in: header
+          name: X-Webhook-Timestamp
+          required: true
+          schema: {type: string, pattern: '^[0-9]+$'}
+        - in: header
+          name: X-Payment-Event-ID
+          required: true
+          schema: {type: string, format: uuid}
+        - in: header
+          name: X-Webhook-Signature
+          required: true
+          schema: {type: string, pattern: '^[a-f0-9]{64}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event_id, user]
+              properties:
+                event_id: {type: string, format: uuid}
+                user:
+                  type: object
+                  required: [authentik_id]
+                  properties:
+                    authentik_id: {type: string, minLength: 1, maxLength: 255}
+      responses:
+        '200': {description: Refresh complete or user has not logged in to VPN yet.}
+        '401': {description: "Signature, timestamp or payload invalid."}
+        '503': {description: Billing unconfigured or refresh failed; retry with fresh timestamp.}
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/HealthOK'}
+  /livez:
+    get:
+      operationId: getLiveness
+      tags: [Health]
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/LivenessOK'}
+  /readyz:
+    get:
+      operationId: getReadiness
+      tags: [Health]
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/ReadinessOK'}
+        '503': {$ref: '#/components/responses/ReadinessDegraded'}
+  /.well-known/midorivpn/edge-health:
+    get:
+      operationId: probeEdgeHealth
+      tags: [Health]
+      security: []
+      description: Minimal public client reachability probe. It returns no node, user, capacity, or version data.
+      responses:
+        '204': {$ref: '#/components/responses/EdgeHealth'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+    head:
+      operationId: probeEdgeHealthHeaders
+      tags: [Health]
+      security: []
+      description: Header-only form of the minimal public client reachability probe.
+      responses:
+        '204': {$ref: '#/components/responses/EdgeHealth'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+  /api/v1/tunnel/ws:
+    get:
+      operationId: openTunnelWebSocket
+      tags: [Connections, Realtime]
+      security: [{TunnelBearer: []}]
+      x-midorivpn-availability: WSSTunnelEnabled
+      description: WebSocket upgrade carrying tunnel datagrams with a short-lived scoped credential.
+      responses:
+        '101': {description: WebSocket protocol switch.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  /api/v1/node/enroll:
+    post:
+      operationId: enrollCoreNode
+      tags: [Node plane]
+      security:
+        - EnrollmentBearer: []
+          NodeID: []
+          NodeTimestamp: []
+          NodeNonce: []
+          NodeSignature: []
+      requestBody: {$ref: '#/components/requestBodies/NodeEnrollment'}
+      responses:
+        '201': {$ref: '#/components/responses/NodeEnrollment'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/node/heartbeat:
+    post:
+      operationId: reportCoreNodeHeartbeat
+      tags: [Node plane]
+      security:
+        - NodeID: []
+          NodeTimestamp: []
+          NodeNonce: []
+          NodeSignature: []
+      requestBody: {$ref: '#/components/requestBodies/NodeHeartbeat'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/node/proxy-access:
+    post:
+      operationId: checkProxyDeviceAccess
+      summary: Check a current proxy device grant
+      description: Principal protected management only. The signed node must own the gateway named by the signed credential.
+      security:
+        - NodeSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credential, server_id, cluster_id]
+              properties:
+                credential:
+                  type: string
+                server_id:
+                  type: string
+                  format: uuid
+                cluster_id:
+                  type: string
+                  format: uuid
+      responses:
+        '204':
+          description: Device and credential are currently authorized
+        '400':
+          description: Invalid request
+        '401':
+          description: Invalid node signature
+        '403':
+          description: Device, credential or gateway binding denied
+        '503':
+          description: Authorization state is unavailable
+  /api/v1/node/desired-state:
+    get:
+      operationId: getCoreNodeDesiredState
+      tags: [Node plane]
+      security:
+        - NodeID: []
+          NodeTimestamp: []
+          NodeNonce: []
+          NodeSignature: []
+      responses:
+        '200': {$ref: '#/components/responses/SignedDesiredState'}
+        '204': {description: No desired revision has been issued for this node.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  /api/v1/peers:
+    parameters: []
+    get:
+      operationId: listNodePeers
+      tags: [Node plane]
+      security: &nodeSignatureSecurity
+        - NodeID: []
+          NodeTimestamp: []
+          NodeNonce: []
+          NodeSignature: []
+      responses:
+        '200': {$ref: '#/components/responses/NodePeerList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      operationId: addNodePeer
+      tags: [Node plane]
+      security: *nodeSignatureSecurity
+      requestBody: {$ref: '#/components/requestBodies/AddPeer'}
+      responses:
+        '200': {$ref: '#/components/responses/NodePeerProvision'}
+        '201': {$ref: '#/components/responses/NodePeerProvision'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/peers/{pubkey}:
+    parameters:
+      - {$ref: '#/components/parameters/PublicKey'}
+    put:
+      operationId: updateNodePeer
+      tags: [Node plane]
+      security: *nodeSignatureSecurity
+      requestBody: {$ref: '#/components/requestBodies/UpdatePeer'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: removeNodePeer
+      tags: [Node plane]
+      security: *nodeSignatureSecurity
+      parameters:
+        - {$ref: '#/components/parameters/ExpectedOperationID'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/peers/{pubkey}/stats:
+    parameters:
+      - {$ref: '#/components/parameters/PublicKey'}
+    get:
+      operationId: getNodePeerStats
+      tags: [Node plane]
+      security: *nodeSignatureSecurity
+      responses:
+        '200': {$ref: '#/components/responses/NodePeer'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/stats:
+    get:
+      operationId: getNodeStats
+      tags: [Node plane]
+      security: *nodeSignatureSecurity
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /extension/callback:
+    get:
+      operationId: completeExtensionOAuth
+      tags: [OAuth]
+      security: []
+      x-midorivpn-config-key: EXTENSION_CALLBACK_PATH
+      x-midorivpn-availability: principal profile with DB and JWKS
+      parameters:
+        - {name: code, in: query, required: false, schema: {type: string}}
+        - {name: state, in: query, required: false, schema: {type: string}}
+        - {name: error, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Human-readable completion page that attempts to close itself.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content: {text/html: {schema: {type: string}}}
+  /api/v1/auth/config:
+    get:
+      operationId: getOIDCConfiguration
+      tags: [OAuth]
+      security: []
+      x-midorivpn-availability: principal profile with DB and JWKS
+      responses:
+        '200':
+          description: Public OIDC client discovery.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OIDCConfigurationEnvelope'}
+  /api/v1/auth/callback:
+    post:
+      operationId: exchangeAuthorizationCode
+      tags: [OAuth]
+      security: []
+      x-midorivpn-availability: principal profile with DB and JWKS
+      requestBody: {$ref: '#/components/requestBodies/OAuthCallback'}
+      responses:
+        '200': {$ref: '#/components/responses/TokenResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshOIDCTokens
+      tags: [OAuth]
+      security: []
+      x-midorivpn-availability: principal profile with DB and JWKS
+      requestBody: {$ref: '#/components/requestBodies/OAuthRefresh'}
+      responses:
+        '200': {$ref: '#/components/responses/TokenResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+        default: {$ref: '#/components/responses/InternalError'}
+  /api/v1/auth/logout:
+    post:
+      operationId: logoutOIDCSession
+      tags: [OAuth]
+      security: []
+      x-midorivpn-availability: principal profile with DB and JWKS
+      requestBody: {$ref: '#/components/requestBodies/OAuthLogout'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /pki/client-ca.pem:
+    get:
+      operationId: getClientCertificateAuthority
+      tags: [PKI]
+      security: []
+      x-midorivpn-availability: configured client PKI
+      responses:
+        '200':
+          description: Public client CA certificate.
+          content: {application/x-pem-file: {schema: {type: string}}}
+  /pki/client.crl:
+    get:
+      operationId: getClientCertificateRevocationList
+      tags: [PKI]
+      security: []
+      x-midorivpn-availability: configured client PKI
+      responses:
+        '200':
+          description: Signed DER certificate revocation list.
+          content:
+            application/pkix-crl:
+              schema: {type: string, contentEncoding: base64}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/v1/control/me:
+    get:
+      operationId: getCurrentUser
+      tags: [Profile]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/control/quota:
+    get:
+      operationId: getCurrentUserQuota
+      tags: [Profile]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/control/dashboard/summary:
+    get:
+      operationId: getCurrentUserDashboardSummary
+      tags: [Profile]
+      description: Returns device counts, quota, aggregate traffic, and recent sessions without deriving devices from peer history. Infrastructure is present only for administrators.
+      responses:
+        '200': {$ref: '#/components/responses/DashboardSummary'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/proxy-credentials:
+    post:
+      operationId: createProxyCredential
+      tags: [Credentials]
+      requestBody: {$ref: '#/components/requestBodies/ProxyCredential'}
+      responses:
+        '200': {$ref: '#/components/responses/ProxyCredential'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/control/tunnel-credentials:
+    post:
+      operationId: createTunnelCredential
+      tags: [Credentials]
+      requestBody: {$ref: '#/components/requestBodies/TunnelCredential'}
+      responses:
+        '200': {$ref: '#/components/responses/TunnelCredential'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  /api/v1/control/servers:
+    get:
+      operationId: listAvailableServers
+      tags: [Servers]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/servers/candidates:
+    get:
+      operationId: listServerCandidates
+      tags: [Servers]
+      description: Returns only capacity-eligible modeled placements with a current centrally certified transport.
+      parameters:
+        - name: protocol
+          in: query
+          required: true
+          schema: {type: string, enum: [wireguard, wss, masque, openvpn, ikev2, proxy]}
+      responses:
+        '200': {$ref: '#/components/responses/ServerCandidateList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/certificates:
+    get:
+      operationId: listDeviceCertificates
+      tags: [PKI]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: enrollDeviceCertificate
+      tags: [PKI]
+      requestBody: {$ref: '#/components/requestBodies/CertificateEnrollment'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/control/certificates/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    delete:
+      operationId: revokeDeviceCertificate
+      tags: [PKI]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/v1/control/devices:
+    get:
+      operationId: listCurrentUserDevices
+      tags: [Connections]
+      responses:
+        '200': {$ref: '#/components/responses/DeviceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/devices/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    patch:
+      operationId: updateCurrentUserDevice
+      tags: [Connections]
+      requestBody: {$ref: '#/components/requestBodies/DeviceUpdate'}
+      responses:
+        '200': {$ref: '#/components/responses/Device'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: revokeCurrentUserDevice
+      tags: [Connections]
+      responses:
+        '200': {$ref: '#/components/responses/Device'}
+        '202': {$ref: '#/components/responses/Accepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/devices/{id}/sessions:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+      - {$ref: '#/components/parameters/Page'}
+      - {$ref: '#/components/parameters/PageSize'}
+      - {name: status, in: query, schema: {type: string, enum: [all, active, inactive], default: all}}
+      - {name: sort, in: query, schema: {type: string, enum: [created_at, last_handshake, traffic], default: created_at}}
+      - {$ref: '#/components/parameters/Order'}
+    get:
+      operationId: listCurrentUserDeviceSessions
+      tags: [Connections]
+      responses:
+        '200': {$ref: '#/components/responses/DeviceSessionPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/v1/control/connections:
+    get:
+      operationId: listCurrentUserConnections
+      tags: [Connections]
+      description: Returns active sessions only; historical sessions are paginated under their device.
+      responses:
+        '200': {$ref: '#/components/responses/ConnectionList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: createConnection
+      tags: [Connections]
+      requestBody: {$ref: '#/components/requestBodies/Connection'}
+      responses:
+        '200': {$ref: '#/components/responses/ConnectionConfiguration'}
+        '201': {$ref: '#/components/responses/ConnectionConfiguration'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+  /api/v1/control/connections/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    delete:
+      operationId: disconnectConnection
+      tags: [Connections]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '202': {$ref: '#/components/responses/Accepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/connections/{id}/config:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      operationId: exportWireGuardConfiguration
+      tags: [Connections]
+      responses:
+        '200':
+          description: WireGuard configuration text.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content: {text/plain: {schema: {type: string}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/control/connections/{id}/qr:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      operationId: exportWireGuardQRCode
+      tags: [Connections]
+      responses:
+        '200':
+          description: PNG QR code for the WireGuard configuration.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content: {image/png: {schema: {type: string, contentEncoding: base64}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/audit-logs:
+    get:
+      operationId: listCurrentUserAuditLogs
+      tags: [Profile]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/v1/control/mesh:
+    get:
+      operationId: listCurrentUserMeshes
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: createMesh
+      tags: [Mesh]
+      requestBody: {$ref: '#/components/requestBodies/MeshCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/control/mesh/join:
+    post:
+      operationId: joinMesh
+      tags: [Mesh]
+      requestBody: {$ref: '#/components/requestBodies/MeshJoin'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '410': {$ref: '#/components/responses/Gone'}
+  /api/v1/control/mesh/auto:
+    post:
+      operationId: enableAutomaticMesh
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '201': {$ref: '#/components/responses/Created'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    delete:
+      operationId: deleteAutomaticMesh
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/node:
+    get:
+      operationId: getMeshNodeStatus
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: activateMeshNode
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '201': {$ref: '#/components/responses/Created'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    delete:
+      operationId: deactivateMeshNode
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/exit-nodes:
+    get:
+      operationId: listMeshExitNodes
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/exit-node/register:
+    post:
+      operationId: registerMeshExitNode
+      tags: [Mesh]
+      requestBody: {$ref: '#/components/requestBodies/ExitNodeRegistration'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/exit-node/register/{meshID}:
+    parameters:
+      - {$ref: '#/components/parameters/MeshID'}
+    delete:
+      operationId: deregisterMeshExitNode
+      tags: [Mesh]
+      description: Idempotently removes the caller's exit-node capability from the named mesh without a request body.
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/exit-node:
+    put:
+      operationId: selectMeshExitNode
+      tags: [Mesh]
+      requestBody: {$ref: '#/components/requestBodies/ExitNodeSelection'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: clearMeshExitNode
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      operationId: getMesh
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      operationId: leaveMesh
+      tags: [Mesh]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/control/mesh/{id}/invite:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      operationId: regenerateMeshInvite
+      tags: [Mesh]
+      requestBody: {$ref: '#/components/requestBodies/MeshInvite'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/v1/admin/dashboard/stats:
+    get:
+      operationId: getAdminDashboardStats
+      tags: [Administration]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/health:
+    get:
+      operationId: getAdminDetailedHealth
+      tags: [Administration, Health]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/users:
+    get:
+      operationId: listAdminUsers
+      tags: [Administration]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, banned], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [created_at, email, display_name], default: created_at}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminUserPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createAdminUser
+      tags: [Administration]
+      requestBody: {$ref: '#/components/requestBodies/AdminUserCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/users/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      operationId: getAdminUser
+      tags: [Administration]
+      description: Returns the account and one server-paginated page of its session history.
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, inactive], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [created_at, last_handshake, traffic], default: created_at}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminUserDetail'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      operationId: updateAdminUser
+      tags: [Administration]
+      requestBody: {$ref: '#/components/requestBodies/AdminUserUpdate'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      operationId: deleteAdminUser
+      tags: [Administration]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/users/{id}/ban:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      operationId: banAdminUser
+      tags: [Administration]
+      requestBody: {$ref: '#/components/requestBodies/BanUser'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '202': {$ref: '#/components/responses/Accepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: unbanAdminUser
+      tags: [Administration]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/admin/servers:
+    get:
+      operationId: listAdminServers
+      tags: [Administration, Servers]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, inactive, draining], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [name, created_at, current_peers], default: name}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminServerPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createAdminServer
+      tags: [Administration, Servers]
+      requestBody: {$ref: '#/components/requestBodies/ServerCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/servers/reachability:
+    get:
+      operationId: inspectAdminServerReachability
+      tags: [Administration, Servers]
+      description: Measures Control-to-Core management reachability; this is not client latency.
+      responses:
+        '200': {$ref: '#/components/responses/ServerReachabilityList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/servers/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    put:
+      operationId: updateAdminServer
+      tags: [Administration, Servers]
+      requestBody: {$ref: '#/components/requestBodies/ServerUpdate'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+    delete:
+      operationId: deleteAdminServer
+      tags: [Administration, Servers]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/node-identities:
+    get:
+      operationId: listAdminNodeIdentities
+      tags: [Administration, Node plane]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, revoked], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [node_id, source], default: node_id}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminNodeIdentityPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      operationId: registerAdminNodeIdentity
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/NodeIdentity'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/node-identities/{nodeID}:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    delete:
+      operationId: revokeAdminNodeIdentity
+      tags: [Administration, Node plane]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/node-identities/{nodeID}/restore:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    post:
+      operationId: restoreAdminNodeIdentity
+      tags: [Administration, Node plane]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/clusters:
+    get:
+      operationId: listAdminClusters
+      tags: [Administration, Node plane]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, enrolling, inactive, active, draining, revoked, retired], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [name, region, node_count, created_at], default: name}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminClusterPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: createAdminCluster
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/ClusterCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/clusters/{clusterID}/nodes:
+    parameters:
+      - {$ref: '#/components/parameters/ClusterID'}
+    get:
+      operationId: listAdminCoreNodes
+      tags: [Administration, Node plane]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, enrolling, inactive, active, draining, revoked, retired], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [name, created_at, last_seen_at, core_version], default: name}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminCoreNodePage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: createAdminCoreNode
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/CoreNodeCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/admin/nodes/{nodeID}/enrollment-token:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    post:
+      operationId: issueAdminNodeEnrollmentToken
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/NodeEnrollmentTokenIssue'}
+      responses:
+        '201': {$ref: '#/components/responses/NodeEnrollmentToken'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/admin/nodes/{nodeID}:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    patch:
+      operationId: updateAdminCoreNode
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/CoreNodeUpdate'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/admin/nodes/{nodeID}/revoke:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    post:
+      operationId: revokeAdminCoreNode
+      tags: [Administration, Node plane]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/admin/nodes/{nodeID}/desired-state:
+    parameters:
+      - {$ref: '#/components/parameters/NodeID'}
+    post:
+      operationId: createAdminNodeDesiredState
+      tags: [Administration, Node plane]
+      requestBody: {$ref: '#/components/requestBodies/DesiredStateCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/SignedDesiredState'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/peers:
+    get:
+      operationId: listAdminPeers
+      tags: [Administration, Connections]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, inactive], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [created_at, last_handshake, traffic], default: created_at}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminPeerPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/peers/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    delete:
+      operationId: disconnectAdminPeer
+      tags: [Administration, Connections]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '202': {$ref: '#/components/responses/Accepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/admin/mesh:
+    get:
+      operationId: listAdminMeshes
+      tags: [Administration, Mesh]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, active, inactive], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [created_at, name, member_count], default: created_at}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminMeshPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/audit-logs:
+    get:
+      operationId: listAdminAuditLogs
+      tags: [Administration]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [created_at, action], default: created_at}}
+        - {$ref: '#/components/parameters/Order'}
+        - {name: action, in: query, schema: {type: string, maxLength: 128}}
+      responses:
+        '200': {$ref: '#/components/responses/AdminAuditLogPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/trusted-extension-origins:
+    get:
+      operationId: listAdminTrustedExtensionOrigins
+      tags: [Administration, OAuth]
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {$ref: '#/components/parameters/Search'}
+        - {name: status, in: query, schema: {type: string, enum: [all, trusted, revoked], default: all}}
+        - {name: sort, in: query, schema: {type: string, enum: [updated_at, created_at, origin], default: updated_at}}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200': {$ref: '#/components/responses/AdminExtensionOriginPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/trusted-extension-origins/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    put:
+      operationId: updateAdminTrustedExtensionOrigin
+      tags: [Administration, OAuth]
+      requestBody: {$ref: '#/components/requestBodies/ExtensionOriginUpdate'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /ws:
+    get:
+      operationId: openControlWebSocket
+      tags: [Realtime]
+      security: []
+      x-midorivpn-authentication: OIDC token in the first WebSocket message
+      description: Control WebSocket; authentication occurs in the first message, never in the query string.
+      responses:
+        '101': {description: WebSocket protocol switch.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Authentik JWT or JWE
+      description: >-
+        Accounts are managed in Authentik. Protected HTTP endpoints and the
+        authenticated WebSocket require a valid subject and the exact vpn-users
+        group. Administrative access additionally requires vpn-admins; global
+        admins or authentik Admins groups do not grant VPN administrator privileges.
+    TunnelBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: Ed25519 mvpn2 credential
+    EnrollmentBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: one-use Core node enrollment token
+    NodeID:
+      type: apiKey
+      in: header
+      name: X-Node-ID
+    NodeTimestamp:
+      type: apiKey
+      in: header
+      name: X-Node-Timestamp
+    NodeNonce:
+      type: apiKey
+      in: header
+      name: X-Node-Nonce
+    NodeSignature:
+      type: apiKey
+      in: header
+      name: X-Node-Signature
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    NodeID:
+      name: nodeID
+      in: path
+      required: true
+      schema: {type: string, minLength: 1}
+    ClusterID:
+      name: clusterID
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    MeshID:
+      name: meshID
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    PublicKey:
+      name: pubkey
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/WireGuardKey'}
+    ExpectedOperationID:
+      name: expected_operation_id
+      in: query
+      required: true
+      description: Operation that must still own the peer before it can be removed.
+      schema: {type: string, format: uuid}
+    Page:
+      name: page
+      in: query
+      schema: {type: integer, minimum: 1, default: 1}
+    PageSize:
+      name: page_size
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+    Search:
+      name: search
+      in: query
+      description: Case-insensitive prefix search over the documented resource fields.
+      schema: {type: string, maxLength: 128}
+    Order:
+      name: order
+      in: query
+      schema: {type: string, enum: [asc, desc], default: desc}
+  schemas:
+    SuccessEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {}
+    ErrorEnvelope:
+      type: object
+      required: [ok, error, code]
+      properties:
+        ok: {const: false}
+        error: {type: string}
+        code:
+          type: string
+          description: Stable machine-readable identifier; clients must not branch on error prose.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - method_not_allowed
+            - conflict
+            - gone
+            - request_too_large
+            - unsupported_media_type
+            - unprocessable_entity
+            - rate_limited
+            - internal_error
+            - not_implemented
+            - bad_gateway
+            - service_unavailable
+            - gateway_timeout
+            - request_failed
+            - auth_provider_rejected
+            - auth_provider_rate_limited
+            - auth_provider_unavailable
+            - oauth_invalid_grant
+            - oauth_invalid_request
+            - oauth_unauthorized_client
+            - oauth_unsupported_grant_type
+            - client_pki_unavailable
+            - connection_in_progress
+            - device_limit_reached
+            - device_revoked
+            - device_cleanup_pending
+            - disconnect_pending
+            - ban_cleanup_pending
+            - active_devices_must_be_disconnected
+            - server_not_drained
+            - peer_operation_conflict
+            - core_peer_state_unavailable
+            - origin_country_unavailable
+            - node_enrollment_unauthorized
+            - node_authentication_failed
+      additionalProperties: false
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token:
+          type: string
+          x-midorivpn-sensitive: true
+        token_type: {type: string}
+        expires_in: {type: integer}
+        refresh_token:
+          type: string
+          x-midorivpn-sensitive: true
+        id_token:
+          type: string
+          x-midorivpn-sensitive: true
+    OIDCConfigurationEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data:
+          type: object
+          required: [issuer, authorization_endpoint, token_endpoint, client_id, redirect_uri]
+          properties:
+            issuer: {type: string, format: uri}
+            authorization_endpoint: {type: string, format: uri}
+            token_endpoint: {type: string, format: uri}
+            userinfo_endpoint: {type: string, format: uri}
+            end_session_endpoint: {type: string, format: uri}
+            jwks_uri: {type: string, format: uri}
+            client_id: {type: string}
+            redirect_uri: {type: string, format: uri}
+    AddPeerRequest:
+      type: object
+      additionalProperties: false
+      required: [public_key, operation_id]
+      properties:
+        public_key: {$ref: '#/components/schemas/WireGuardKey'}
+        operation_id: {type: string, format: uuid}
+        preshared_key:
+          allOf: [{$ref: '#/components/schemas/WireGuardKey'}]
+          writeOnly: true
+        keepalive: {type: integer, minimum: 1, maximum: 65535, default: 25}
+    UpdatePeerRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        keepalive: {type: integer, minimum: 0, maximum: 65535}
+    WireGuardKey:
+      type: string
+      minLength: 44
+      maxLength: 44
+      pattern: '^[A-Za-z0-9+/]{43}=$'
+      description: Canonical padded base64 encoding of exactly 32 bytes.
+    NodePeerProvision:
+      type: object
+      additionalProperties: false
+      required: [public_key, operation_id, allowed_ip, endpoint]
+      properties:
+        public_key: {$ref: '#/components/schemas/WireGuardKey'}
+        operation_id: {type: string, format: uuid}
+        allowed_ip: {type: string}
+        endpoint: {type: string}
+    NodePeer:
+      type: object
+      additionalProperties: false
+      required: [public_key, operation_id, allowed_ip, keepalive, tx_bytes, rx_bytes]
+      properties:
+        public_key: {$ref: '#/components/schemas/WireGuardKey'}
+        operation_id: {type: string, format: uuid}
+        allowed_ip: {type: string}
+        keepalive: {type: integer, minimum: 0, maximum: 65535}
+        last_handshake: {type: string, format: date-time}
+        tx_bytes: {type: integer, format: int64, minimum: 0}
+        rx_bytes: {type: integer, format: int64, minimum: 0}
+        endpoint: {type: string}
+    NodePeerProvisionEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/NodePeerProvision'}
+    NodePeerEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/NodePeer'}
+    NodePeerListEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/NodePeer'}
+    OAuthCallbackRequest:
+      type: object
+      required: [code, redirect_uri]
+      properties:
+        code: {type: string, writeOnly: true}
+        redirect_uri: {type: string, format: uri}
+        code_verifier: {type: string, writeOnly: true}
+    OAuthRefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: {type: string, writeOnly: true}
+    OAuthLogoutRequest:
+      type: object
+      properties:
+        access_token: {type: string, writeOnly: true}
+        refresh_token: {type: string, writeOnly: true}
+    ConnectionRequest:
+      type: object
+      additionalProperties: false
+      required: [public_key]
+      anyOf:
+        - required: [device]
+        - required: [device_name]
+      properties:
+        server_id: {type: string, format: uuid}
+        public_key: {$ref: '#/components/schemas/WireGuardKey'}
+        device_name:
+          type: string
+          maxLength: 64
+          deprecated: true
+          description: Transitional identity for clients without a persistent installation UUID.
+        device: {$ref: '#/components/schemas/DeviceRegistration'}
+        connection_reason:
+          type: string
+          enum: [user, automatic_failover]
+          default: user
+          description: Records whether the client initiated a normal connection or an automatic failover without changing device identity.
+        pq_kem_public_key: {type: string, writeOnly: true}
+    DeviceRegistration:
+      type: object
+      additionalProperties: false
+      required: [client_instance_id, reported_name, device_type]
+      properties:
+        client_instance_id: {type: string, format: uuid}
+        reported_name: {type: string, minLength: 1, maxLength: 64}
+        device_type: {type: string, enum: [desktop, extension, manual, mobile]}
+        adapter_reference:
+          type: string
+          pattern: '^net-v1:[A-Za-z0-9_-]{43}$'
+          description: Private secondary HMAC reference; never a raw MAC or unique identity key.
+    Device:
+      type: object
+      additionalProperties: false
+      required: [id, client_instance_id, reported_name, alias, display_name, device_type, adapter_reference, adapter_label, first_seen_at, last_seen_at, revoked_at, status, active_connection]
+      properties:
+        id: {type: string, format: uuid}
+        client_instance_id:
+          type: [string, 'null']
+          format: uuid
+          description: Null only for safely isolated historical clients.
+        reported_name: {type: string, minLength: 1, maxLength: 64}
+        alias: {type: string, maxLength: 64}
+        display_name: {type: string, minLength: 1, maxLength: 64}
+        device_type: {type: string, enum: [desktop, extension, manual, mobile]}
+        adapter_reference:
+          type: string
+          pattern: '^(net-v1:[A-Za-z0-9_-]{43})?$'
+        adapter_label: {type: string, pattern: '^(LAN · [A-F0-9]{8})?$'}
+        first_seen_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
+        revoked_at: {type: [string, 'null'], format: date-time}
+        status:
+          type: string
+          enum: [connected, disconnected, connecting, disconnecting, cleanup_pending, revoked]
+        active_connection:
+          oneOf:
+            - {$ref: '#/components/schemas/DeviceConnection'}
+            - {type: 'null'}
+    DeviceConnection:
+      type: object
+      additionalProperties: false
+      required: [id, device_id, server_id, protocol, public_key, assigned_ip, is_active, bytes_sent, bytes_received, last_handshake, created_at, expires_at]
+      properties:
+        id: {type: string, format: uuid}
+        device_id: {type: string, format: uuid}
+        server_id: {type: string, format: uuid}
+        protocol: {type: string, enum: [wireguard, openvpn, ikev2, wss, masque, proxy]}
+        public_key: {type: string}
+        assigned_ip: {type: string}
+        is_active: {type: boolean}
+        bytes_sent: {type: integer, format: int64}
+        bytes_received: {type: integer, format: int64}
+        last_handshake: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time}
+    DeviceSessionPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/DeviceConnection'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminUser:
+      type: object
+      additionalProperties: false
+      required: [id, authentik_uid, email, display_name, groups, is_banned, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        authentik_uid: {type: string, minLength: 1}
+        email: {type: string, format: email}
+        display_name: {type: string}
+        groups: {type: array, items: {type: string}}
+        is_banned: {type: boolean}
+        banned_at: {type: string, format: date-time}
+        ban_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    AdminTransportCapability:
+      type: object
+      required: [protocol, host, port, enabled, priority, health_status, metadata]
+      properties:
+        protocol: {type: string, enum: [wireguard, wss, masque, openvpn, ikev2, proxy]}
+        host: {type: string}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        enabled: {type: boolean}
+        priority: {type: integer, minimum: 0, maximum: 1000}
+        health_status: {type: string, enum: [unknown, healthy, degraded, disabled]}
+        last_checked_at: {type: [string, 'null'], format: date-time}
+        metadata: {type: object, additionalProperties: true}
+    ServerCandidate:
+      type: object
+      additionalProperties: false
+      required: [id, name, location, country_code, protocol, probe_url, endpoint, port, priority]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1}
+        location: {type: string}
+        country_code: {type: string}
+        protocol: {type: string, enum: [wireguard, wss, masque, openvpn, ikev2, proxy]}
+        probe_url: {$ref: '#/components/schemas/EdgeProbeURL'}
+        endpoint: {type: string, minLength: 1}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        priority: {type: integer, minimum: 0, maximum: 1000}
+    ServerCandidateListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {type: array, items: {$ref: '#/components/schemas/ServerCandidate'}}
+    ServerReachability:
+      type: object
+      additionalProperties: false
+      required: [server_id, name, host, location, country_code, control_latency_ms, available]
+      properties:
+        server_id: {type: string, format: uuid}
+        name: {type: string}
+        host: {type: string}
+        location: {type: string}
+        country_code: {type: string}
+        control_latency_ms: {type: integer, format: int64, minimum: 0}
+        available: {type: boolean}
+    ServerReachabilityListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {type: array, items: {$ref: '#/components/schemas/ServerReachability'}}
+    AdminServer:
+      type: object
+      required: [id, name, host, probe_url, endpoint, port, wg_port, public_key, location, country_code, max_peers, current_peers, is_active, supports_wireguard, supports_proxy, supports_mesh_exit, transports, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        node_id: {type: string, format: uuid}
+        name: {type: string}
+        host: {type: string}
+        probe_url:
+          description: Empty only for historical servers awaiting explicit probe configuration.
+          oneOf:
+            - {type: string, const: ''}
+            - {$ref: '#/components/schemas/EdgeProbeURL'}
+        endpoint: {type: string}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        wg_port: {type: integer, minimum: 1, maximum: 65535}
+        public_key: {type: string}
+        location: {type: string}
+        country_code: {type: string}
+        max_peers: {type: integer, minimum: 1}
+        current_peers: {type: integer, minimum: 0}
+        is_active: {type: boolean}
+        draining_at: {type: string, format: date-time}
+        supports_wireguard: {type: boolean}
+        supports_proxy: {type: boolean}
+        supports_mesh_exit: {type: boolean}
+        transports: {type: array, items: {$ref: '#/components/schemas/AdminTransportCapability'}}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    AdminNodeIdentity:
+      type: object
+      additionalProperties: false
+      required: [node_id, public_key, revoked, source]
+      properties:
+        node_id: {type: string, minLength: 1}
+        public_key: {type: string}
+        revoked: {type: boolean}
+        source: {type: string}
+    AdminAuditLog:
+      type: object
+      additionalProperties: false
+      required: [id, action, metadata, ip_address, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        user_id: {type: string, format: uuid}
+        user_email: {type: string, format: email}
+        action: {type: string}
+        metadata: {type: object, additionalProperties: true}
+        ip_address: {type: string}
+        created_at: {type: string, format: date-time}
+    AdminMeshMember:
+      type: object
+      required: [mesh_ip, display_name, email, user_id, public_ip, connected, joined_at]
+      properties:
+        mesh_ip: {type: string}
+        display_name: {type: string}
+        email: {type: string, format: email}
+        user_id: {type: string, format: uuid}
+        public_ip: {type: string}
+        connected: {type: boolean}
+        joined_at: {type: string, format: date-time}
+    AdminMeshNetwork:
+      type: object
+      additionalProperties: false
+      required: [id, name, subnet, is_active, member_count, country_code, is_session, created_at, members]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        subnet: {type: string}
+        is_active: {type: boolean}
+        member_count: {type: integer, minimum: 0}
+        country_code: {type: string}
+        public_ip: {type: string}
+        is_session: {type: boolean}
+        created_at: {type: string, format: date-time}
+        members: {type: array, items: {$ref: '#/components/schemas/AdminMeshMember'}}
+    AdminExtensionOrigin:
+      type: object
+      additionalProperties: false
+      required: [id, origin, revoked, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        origin: {type: string}
+        revoked: {type: boolean}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    AdminUserPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminUser'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminServerPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminServer'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    ClusterState:
+      type: string
+      enum: [enrolling, inactive, active, draining, revoked, retired]
+    AdminCluster:
+      type: object
+      additionalProperties: false
+      required: [id, name, region, state, policy_labels, is_principal, node_count, active_node_count, healthy_node_count, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 64}
+        region: {type: string, minLength: 1, maxLength: 64}
+        state: {$ref: '#/components/schemas/ClusterState'}
+        policy_labels: {type: object, additionalProperties: {type: string}}
+        is_principal: {type: boolean}
+        node_count: {type: integer, minimum: 0}
+        active_node_count: {type: integer, minimum: 0}
+        healthy_node_count: {type: integer, minimum: 0}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    AdminClusterPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminCluster'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminNodeTransportState:
+      type: object
+      additionalProperties: false
+      required: [status, certified]
+      properties:
+        status: {type: string, enum: [unknown, healthy, degraded, error, disabled]}
+        certified: {type: boolean}
+    AdminCoreNode:
+      type: object
+      additionalProperties: false
+      required: [id, cluster_id, name, management_host, state, core_version, enrolled, enrolled_at, last_seen_at, desired_revision, desired_expires_at, minimum_core_version, applied_revision, health_status, version_compatible, current_peers, max_peers, transport_states, last_error_code, observed_at, server_id, server_name, placement_ready, placement_reason, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        cluster_id: {type: string, format: uuid}
+        name: {type: string}
+        management_host: {type: string}
+        state: {$ref: '#/components/schemas/ClusterState'}
+        core_version: {type: string}
+        enrolled: {type: boolean}
+        enrolled_at: {type: [string, 'null'], format: date-time}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+        desired_revision: {type: [integer, 'null'], format: int64, minimum: 1}
+        desired_expires_at: {type: [string, 'null'], format: date-time}
+        minimum_core_version: {type: string}
+        applied_revision: {type: [integer, 'null'], format: int64, minimum: 1}
+        health_status: {type: string, enum: ['', unknown, healthy, degraded, error]}
+        version_compatible: {type: [boolean, 'null']}
+        current_peers: {type: [integer, 'null'], minimum: 0}
+        max_peers: {type: [integer, 'null'], minimum: 0}
+        transport_states:
+          type: object
+          maxProperties: 6
+          additionalProperties: {$ref: '#/components/schemas/AdminNodeTransportState'}
+        last_error_code: {type: string, pattern: '^$|^[a-z0-9_]{1,64}$'}
+        observed_at: {type: [string, 'null'], format: date-time}
+        server_id: {type: [string, 'null'], format: uuid}
+        server_name: {type: string}
+        placement_ready: {type: boolean}
+        placement_reason:
+          type: string
+          enum: [ready, cluster_not_active, node_not_active, identity_not_enrolled, server_unbound, server_inactive, desired_missing, desired_expired, observation_missing, heartbeat_stale, health_unavailable, version_incompatible, version_drift, revision_drift, capacity_full, transport_unavailable]
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    AdminCoreNodePage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminCoreNode'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminNodeIdentityPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminNodeIdentity'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminPeerPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/ConnectionSummary'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminAuditLogPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminAuditLog'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminMeshPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminMeshNetwork'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminExtensionOriginPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, page_size, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminExtensionOrigin'}}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+    AdminUserDetail:
+      type: object
+      additionalProperties: false
+      required: [user, peers]
+      properties:
+        user: {$ref: '#/components/schemas/AdminUser'}
+        peers: {$ref: '#/components/schemas/AdminPeerPage'}
+    DeviceUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [alias]
+      properties:
+        alias: {type: string, maxLength: 64, description: Empty clears the user-selected alias.}
+    DeviceEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/Device'}
+    DeviceListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {type: array, items: {$ref: '#/components/schemas/Device'}}
+    DeviceSessionPageEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/DeviceSessionPage'}
+    DurableOperationStatus:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [disconnect_pending, ban_cleanup_pending, device_cleanup_pending]
+        operation_id:
+          type: string
+          format: uuid
+          description: Present when the pending transition is backed by a durable peer operation.
+    DurableOperationStatusEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/DurableOperationStatus'}
+    ConnectionSummary:
+      type: object
+      description: A persisted connection summary. It never includes a preshared key.
+      required: [id, user_id, server_id, public_key, assigned_ip, is_active, device_name]
+      properties:
+        id: {type: string, format: uuid}
+        user_id: {type: string, format: uuid}
+        user_email: {type: string, format: email}
+        server_id: {type: string, format: uuid}
+        public_key: {type: string}
+        assigned_ip: {type: string}
+        is_active: {type: boolean}
+        device_name: {type: string}
+        device_id: {type: string, format: uuid}
+        last_handshake: {type: string, format: date-time}
+        bytes_sent: {type: integer, format: int64}
+        bytes_received: {type: integer, format: int64}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+      additionalProperties: false
+    ConnectionConfiguration:
+      type: object
+      description: Sensitive WireGuard material returned only while creating or recovering the authorized connection.
+      required: [peer_id, device_id, peer_ip, server_public_key, server_endpoint, dns, allowed_ips]
+      properties:
+        peer_id: {type: string, format: uuid}
+        device_id: {type: string, format: uuid}
+        peer_ip: {type: string}
+        server_public_key: {type: string}
+        server_endpoint: {type: string}
+        preshared_key:
+          type: string
+          x-midorivpn-sensitive: true
+          description: Returned only in this authorized configuration response and never in connection listings.
+        pq_kem_ciphertext:
+          type: string
+          x-midorivpn-sensitive: true
+        dns: {type: string}
+        allowed_ips: {type: string}
+      additionalProperties: false
+    ConnectionListEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {type: array, items: {$ref: '#/components/schemas/ConnectionSummary'}}
+      additionalProperties: false
+    DashboardTraffic:
+      type: object
+      additionalProperties: false
+      required: [bytes_sent, bytes_received]
+      properties:
+        bytes_sent: {type: integer, format: int64, minimum: 0}
+        bytes_received: {type: integer, format: int64, minimum: 0}
+    DashboardRecentSession:
+      type: object
+      additionalProperties: false
+      required: [id, device_id, device_name, server_id, server_name, protocol, assigned_ip, is_active, bytes_sent, bytes_received, last_handshake, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        device_id: {type: [string, 'null'], format: uuid}
+        device_name: {type: string, minLength: 1, maxLength: 64}
+        server_id: {type: string, format: uuid}
+        server_name: {type: string, minLength: 1}
+        protocol: {type: string, enum: [wireguard, openvpn, ikev2, wss, masque, proxy]}
+        assigned_ip: {type: string, minLength: 1}
+        is_active: {type: boolean}
+        bytes_sent: {type: integer, format: int64, minimum: 0}
+        bytes_received: {type: integer, format: int64, minimum: 0}
+        last_handshake: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+    DashboardInfrastructure:
+      type: object
+      additionalProperties: false
+      required: [total_users, total_servers, active_servers, total_peers, active_peers, total_bytes_sent, total_bytes_received]
+      properties:
+        total_users: {type: integer, minimum: 0}
+        total_servers: {type: integer, minimum: 0}
+        active_servers: {type: integer, minimum: 0}
+        total_peers: {type: integer, minimum: 0}
+        active_peers: {type: integer, minimum: 0}
+        total_bytes_sent: {type: integer, format: int64, minimum: 0}
+        total_bytes_received: {type: integer, format: int64, minimum: 0}
+    DashboardSummary:
+      type: object
+      additionalProperties: false
+      required: [registered_devices, connected_devices, max_devices, available_devices, plan_slug, plan_name, traffic, recent_sessions]
+      properties:
+        registered_devices: {type: integer, minimum: 0}
+        connected_devices: {type: integer, minimum: 0}
+        max_devices: {type: integer, minimum: 1}
+        available_devices: {type: integer, minimum: 0}
+        plan_slug: {type: string, minLength: 1}
+        plan_name: {type: string, minLength: 1}
+        traffic: {$ref: '#/components/schemas/DashboardTraffic'}
+        recent_sessions:
+          type: array
+          maxItems: 6
+          items: {$ref: '#/components/schemas/DashboardRecentSession'}
+        infrastructure: {$ref: '#/components/schemas/DashboardInfrastructure'}
+    DashboardSummaryEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/DashboardSummary'}
+    ConnectionConfigurationEnvelope:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/ConnectionConfiguration'}
+      additionalProperties: false
+    TunnelCredentialRequest:
+      type: object
+      additionalProperties: false
+      required: [peer_id]
+      properties: {peer_id: {type: string, format: uuid}}
+    ProxyCredentialRequest:
+      type: object
+      additionalProperties: false
+      required: [server_id, device]
+      properties:
+        server_id: {type: string, format: uuid}
+        device: {$ref: '#/components/schemas/DeviceRegistration'}
+    TransportCredential:
+      type: string
+      pattern: '^mvpn2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$'
+      writeOnly: true
+      x-midorivpn-sensitive: true
+      description: Opaque Ed25519 credential bound to its audience, user, device, server and cluster.
+    ProxyEndpoint:
+      type: object
+      additionalProperties: false
+      required: [server_id, host, port, country_code, location]
+      properties:
+        server_id: {type: string, format: uuid}
+        host: {type: string, minLength: 1, maxLength: 253}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        country_code: {type: string, minLength: 2, maxLength: 2}
+        location: {type: string, minLength: 1, maxLength: 128}
+    ProxyCredentialResult:
+      type: object
+      additionalProperties: false
+      required: [proxy_token, expires_in, device_id, proxy_endpoint]
+      properties:
+        proxy_token: {$ref: '#/components/schemas/TransportCredential'}
+        expires_in: {type: integer, minimum: 1, maximum: 900}
+        device_id: {type: string, format: uuid}
+        proxy_endpoint: {$ref: '#/components/schemas/ProxyEndpoint'}
+    ProxyCredentialEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/ProxyCredentialResult'}
+    TunnelCredentialResult:
+      type: object
+      additionalProperties: false
+      required: [tunnel_token, expires_in]
+      properties:
+        tunnel_token: {$ref: '#/components/schemas/TransportCredential'}
+        expires_in: {type: integer, minimum: 1, maximum: 900}
+    TunnelCredentialEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/TunnelCredentialResult'}
+    CertificateEnrollmentRequest:
+      type: object
+      additionalProperties: false
+      required: [server_id, csr_pem]
+      anyOf:
+        - required: [device]
+        - required: [device_name]
+      properties:
+        server_id: {type: string, format: uuid}
+        device_name:
+          type: string
+          maxLength: 64
+          deprecated: true
+        device: {$ref: '#/components/schemas/DeviceRegistration'}
+        csr_pem: {type: string, writeOnly: true}
+    MeshCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, maxLength: 80}
+        description: {type: string}
+        max_members: {type: integer, minimum: 1, maximum: 250, default: 10}
+        invite_expires_in_hours: {type: integer}
+    MeshJoinRequest:
+      type: object
+      required: [invite_code]
+      properties: {invite_code: {type: string, format: uuid, writeOnly: true}}
+    MeshInviteRequest:
+      type: object
+      properties: {invite_expires_in_hours: {type: integer}}
+    MeshIDRequest:
+      type: object
+      required: [mesh_id]
+      properties: {mesh_id: {type: string, format: uuid}}
+    ExitNodeRegistrationRequest:
+      allOf:
+        - {$ref: '#/components/schemas/MeshIDRequest'}
+        - type: object
+          required: [proxy_port, supports_tcp]
+          properties:
+            proxy_scheme: {type: string, enum: [http-connect, socks5], default: http-connect}
+            proxy_port: {type: integer, minimum: 1, maximum: 65535}
+            supports_tcp: {type: boolean, const: true}
+            supports_udp: {type: boolean}
+    ExitNodeSelectionRequest:
+      type: object
+      required: [mesh_ip, proxy_port]
+      properties:
+        mesh_ip: {type: string}
+        proxy_scheme: {type: string, enum: [http-connect, socks5], default: http-connect}
+        proxy_port: {type: integer, minimum: 1, maximum: 65535}
+    AdminUserCreateRequest:
+      type: object
+      required: [authentik_uid, email]
+      properties:
+        authentik_uid: {type: string}
+        email: {type: string, format: email}
+        display_name: {type: string}
+        groups: {type: array, items: {type: string}}
+    AdminUserUpdateRequest:
+      type: object
+      properties:
+        email: {type: string, format: email}
+        display_name: {type: string}
+        groups: {type: array, items: {type: string}}
+    BanUserRequest:
+      type: object
+      properties: {reason: {type: string}}
+    TransportRequest:
+      type: object
+      required: [protocol, host, port]
+      properties:
+        protocol: {type: string}
+        host: {type: string}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        enabled: {type: boolean}
+        priority: {type: integer}
+        metadata: {type: object, additionalProperties: true}
+    EdgeProbeURL:
+      type: string
+      format: uri
+      pattern: '^https://[^/?#\s]+/\.well-known/midorivpn/edge-health$'
+    ServerCreateRequest:
+      type: object
+      required: [name, host, probe_url, public_key, transports]
+      properties:
+        name: {type: string}
+        host: {type: string}
+        probe_url: {$ref: '#/components/schemas/EdgeProbeURL'}
+        endpoint: {type: string}
+        port: {type: integer}
+        wg_port: {type: integer}
+        public_key: {type: string}
+        location: {type: string}
+        country_code: {type: string, minLength: 2, maxLength: 2}
+        max_peers: {type: integer}
+        transports: {type: array, minItems: 1, items: {$ref: '#/components/schemas/TransportRequest'}}
+    ServerUpdateRequest:
+      type: object
+      properties:
+        name: {type: string}
+        host: {type: string}
+        probe_url: {$ref: '#/components/schemas/EdgeProbeURL'}
+        endpoint: {type: string}
+        port: {type: integer}
+        wg_port: {type: integer}
+        public_key: {type: string}
+        location: {type: string}
+        country_code: {type: string, minLength: 2, maxLength: 2}
+        max_peers: {type: integer}
+        transports: {type: array, minItems: 1, items: {$ref: '#/components/schemas/TransportRequest'}}
+        is_active: {type: boolean}
+    NodeIdentityRequest:
+      type: object
+      required: [node_id, public_key]
+      properties:
+        node_id: {type: string}
+        public_key: {type: string, writeOnly: true}
+    NodeEnrollmentRequest:
+      type: object
+      additionalProperties: false
+      required: [node_id, public_key]
+      properties:
+        node_id: {type: string, format: uuid}
+        public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+    NodeEnrollmentResult:
+      type: object
+      additionalProperties: false
+      required: [node_id, status]
+      properties:
+        node_id: {type: string, format: uuid}
+        status: {const: enrolled}
+    NodeEnrollmentEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/NodeEnrollmentResult'}
+    NodeHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [schema_version, core_version, health_status, current_peers, max_peers, version_compatible, transport_states, reported_at]
+      properties:
+        schema_version: {type: integer, const: 1}
+        applied_revision: {type: integer, format: int64, minimum: 1}
+        core_version: {type: string, minLength: 1, maxLength: 64}
+        health_status: {type: string, enum: [unknown, healthy, degraded, error]}
+        current_peers: {type: integer, minimum: 0}
+        max_peers: {type: integer, minimum: 0}
+        version_compatible: {type: boolean}
+        transport_states:
+          type: object
+          maxProperties: 6
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [status, certified]
+            properties:
+              status: {type: string, enum: [unknown, healthy, degraded, error, disabled]}
+              certified: {type: boolean}
+        last_error_code: {type: string, pattern: '^[a-z0-9_]{1,64}$'}
+        reported_at: {type: string, format: date-time}
+    DesiredStateEndpoint:
+      type: object
+      additionalProperties: false
+      required: [name, host, port]
+      properties:
+        name: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        host: {type: string, minLength: 1, maxLength: 253}
+        port: {type: integer, minimum: 1, maximum: 65535}
+    DesiredStateCapacity:
+      type: object
+      additionalProperties: false
+      required: [max_peers]
+      properties:
+        max_peers: {type: integer, minimum: 1, maximum: 65536}
+    DesiredStateTransport:
+      type: object
+      additionalProperties: false
+      required: [protocol, enabled, priority, endpoint, secret_references]
+      properties:
+        protocol: {type: string, enum: [wireguard, wss, masque, openvpn, ikev2, proxy]}
+        enabled: {type: boolean}
+        priority: {type: integer, minimum: 0, maximum: 1000}
+        endpoint: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        secret_references:
+          type: array
+          uniqueItems: true
+          items: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+    DesiredStateSecretReference:
+      type: object
+      additionalProperties: false
+      required: [name, fingerprint_sha256]
+      properties:
+        name: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        fingerprint_sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+    DesiredStateBundle:
+      type: object
+      additionalProperties: false
+      required: [schema_version, cluster_id, node_id, revision, previous_revision, issued_at, expires_at, minimum_core_version, management_endpoint, public_endpoints, capacity, transports, secret_references]
+      properties:
+        schema_version: {type: integer, const: 1}
+        cluster_id: {type: string, format: uuid}
+        node_id: {type: string, format: uuid}
+        revision: {type: integer, format: int64, minimum: 1}
+        previous_revision: {type: [integer, 'null'], format: int64, minimum: 1}
+        issued_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        minimum_core_version: {type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'}
+        management_endpoint: {type: string, format: uri}
+        public_endpoints: {type: array, minItems: 1, maxItems: 16, items: {$ref: '#/components/schemas/DesiredStateEndpoint'}}
+        capacity: {$ref: '#/components/schemas/DesiredStateCapacity'}
+        transports: {type: array, maxItems: 6, items: {$ref: '#/components/schemas/DesiredStateTransport'}}
+        secret_references: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/DesiredStateSecretReference'}}
+    SignedDesiredState:
+      type: object
+      additionalProperties: false
+      required: [bundle, signing_key_id, signature]
+      properties:
+        bundle: {$ref: '#/components/schemas/DesiredStateBundle'}
+        signing_key_id: {type: string, minLength: 1, maxLength: 128}
+        signature: {type: string, pattern: '^[A-Za-z0-9_-]{86}$'}
+    SignedDesiredStateEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/SignedDesiredState'}
+    DesiredStateCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_previous_revision, minimum_core_version, public_endpoints, capacity, transports, secret_references]
+      properties:
+        expected_previous_revision: {type: [integer, 'null'], format: int64, minimum: 1}
+        expires_in_seconds: {type: integer, minimum: 60, maximum: 86400, default: 900}
+        minimum_core_version: {type: string, pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'}
+        public_endpoints: {type: array, minItems: 1, maxItems: 16, items: {$ref: '#/components/schemas/DesiredStateEndpoint'}}
+        capacity: {$ref: '#/components/schemas/DesiredStateCapacity'}
+        transports: {type: array, maxItems: 6, items: {$ref: '#/components/schemas/DesiredStateTransport'}}
+        secret_references: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/DesiredStateSecretReference'}}
+    ClusterCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, region]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        region: {type: string, minLength: 1, maxLength: 64}
+        policy_labels: {type: object, additionalProperties: {type: string}}
+        is_principal: {type: boolean}
+    CoreNodeCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, management_host]
+      properties:
+        name: {type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'}
+        management_host: {type: string, minLength: 1, maxLength: 253}
+    CoreNodeUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [management_host]
+      properties:
+        management_host: {type: string, minLength: 1, maxLength: 253, pattern: '^[^[:space:]/?#@]+$'}
+    NodeEnrollmentTokenIssueRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ttl_minutes: {type: integer, minimum: 1, maximum: 1440, default: 15}
+    NodeEnrollmentTokenResult:
+      type: object
+      additionalProperties: false
+      required: [node_id, token, expires_at]
+      properties:
+        node_id: {type: string, format: uuid}
+        token:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          writeOnly: true
+          x-midorivpn-sensitive: true
+        expires_at: {type: string, format: date-time}
+    NodeEnrollmentTokenEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: '#/components/schemas/NodeEnrollmentTokenResult'}
+    ExtensionOriginUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [revoked]
+      properties: {revoked: {type: boolean}}
+  requestBodies:
+    AddPeer: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AddPeerRequest'}}}}
+    UpdatePeer: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/UpdatePeerRequest'}}}}
+    OAuthCallback: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/OAuthCallbackRequest'}}}}
+    OAuthRefresh: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/OAuthRefreshRequest'}}}}
+    OAuthLogout: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/OAuthLogoutRequest'}}}}
+    Connection: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ConnectionRequest'}}}}
+    TunnelCredential: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TunnelCredentialRequest'}}}}
+    ProxyCredential: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ProxyCredentialRequest'}}}}
+    CertificateEnrollment: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CertificateEnrollmentRequest'}}}}
+    DeviceUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DeviceUpdateRequest'}}}}
+    MeshCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MeshCreateRequest'}}}}
+    MeshJoin: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MeshJoinRequest'}}}}
+    MeshInvite: {required: false, content: {application/json: {schema: {$ref: '#/components/schemas/MeshInviteRequest'}}}}
+    ExitNodeRegistration: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ExitNodeRegistrationRequest'}}}}
+    ExitNodeSelection: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ExitNodeSelectionRequest'}}}}
+    AdminUserCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AdminUserCreateRequest'}}}}
+    AdminUserUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AdminUserUpdateRequest'}}}}
+    BanUser: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BanUserRequest'}}}}
+    ServerCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ServerCreateRequest'}}}}
+    ServerUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ServerUpdateRequest'}}}}
+    NodeIdentity: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NodeIdentityRequest'}}}}
+    NodeEnrollment: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NodeEnrollmentRequest'}}}}
+    NodeHeartbeat: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NodeHeartbeatRequest'}}}}
+    ClusterCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ClusterCreateRequest'}}}}
+    CoreNodeCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CoreNodeCreateRequest'}}}}
+    CoreNodeUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CoreNodeUpdateRequest'}}}}
+    NodeEnrollmentTokenIssue: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/NodeEnrollmentTokenIssueRequest'}}}}
+    DesiredStateCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DesiredStateCreateRequest'}}}}
+    ExtensionOriginUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ExtensionOriginUpdateRequest'}}}}
+  responses:
+    OK:
+      description: Successful JSON envelope.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    Created:
+      description: Created JSON envelope.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    Accepted:
+      description: Durable operation accepted and pending convergence.
+      headers:
+        Retry-After: {schema: {type: integer, minimum: 1}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/DurableOperationStatusEnvelope'}}}
+    NodePeerProvision:
+      description: Peer provisioning result. HTTP 201 is new; HTTP 200 is an idempotent replay.
+      content: {application/json: {schema: {$ref: '#/components/schemas/NodePeerProvisionEnvelope'}}}
+    NodePeer:
+      description: Observed peer state tied to its provisioning operation.
+      content: {application/json: {schema: {$ref: '#/components/schemas/NodePeerEnvelope'}}}
+    NodePeerList:
+      description: Complete observed peer list; observation failures return HTTP 503 instead of an empty array.
+      content: {application/json: {schema: {$ref: '#/components/schemas/NodePeerListEnvelope'}}}
+    NodeEnrollment:
+      description: Node identity enrollment completed and the one-use credential consumed.
+      headers:
+        Cache-Control: {schema: {type: string, const: no-store}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/NodeEnrollmentEnvelope'}}}
+    NodeEnrollmentToken:
+      description: One-time plaintext enrollment credential. Control stores only its SHA-256 digest.
+      headers:
+        Cache-Control: {schema: {type: string, const: no-store}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/NodeEnrollmentTokenEnvelope'}}}
+    SignedDesiredState:
+      description: Canonical desired state signed by Control with Ed25519 under a dedicated domain.
+      headers:
+        Cache-Control: {schema: {type: string, const: no-store}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/SignedDesiredStateEnvelope'}}}
+    HealthOK:
+      description: Core process health.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    EdgeHealth:
+      description: Edge is reachable. The response has no body.
+      headers:
+        Cache-Control: {schema: {type: string, const: no-store}}
+        Pragma: {schema: {type: string, const: no-cache}}
+    ServerCandidateList:
+      description: Fail-closed client placement candidates for one requested protocol.
+      content: {application/json: {schema: {$ref: '#/components/schemas/ServerCandidateListEnvelope'}}}
+    ServerReachabilityList:
+      description: Control-to-Core management reachability measurements.
+      content: {application/json: {schema: {$ref: '#/components/schemas/ServerReachabilityListEnvelope'}}}
+    LivenessOK:
+      description: Process liveness and uptime.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    ReadinessOK:
+      description: Public aggregate readiness without dependency details.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    ReadinessDegraded:
+      description: Public aggregate degraded status; implementation still uses a success envelope with HTTP 503.
+      content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}
+    TokenResponse:
+      description: OIDC tokens in a success envelope.
+      headers:
+        Cache-Control:
+          schema: {type: string, const: no-store}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties:
+              ok: {const: true}
+              data: {$ref: '#/components/schemas/TokenResponse'}
+    ConnectionList:
+      description: Connection summaries without preshared keys.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ConnectionListEnvelope'}
+    DashboardSummary:
+      description: Validated per-user Dashboard snapshot with optional administrator infrastructure totals.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DashboardSummaryEnvelope'}
+    Device:
+      description: Registered device with at most one active session.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DeviceEnvelope'}
+    DeviceList:
+      description: Stable device list; historical sessions are not top-level rows.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DeviceListEnvelope'}
+    DeviceSessionPage:
+      description: Paginated session history for one device.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/DeviceSessionPageEnvelope'}
+    AdminUserPage:
+      description: Server-paginated administrator user list.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminUserPage'}}
+    AdminUserDetail:
+      description: Administrator account detail with paginated session history.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminUserDetail'}}
+    AdminServerPage:
+      description: Server-paginated administrator server list.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminServerPage'}}
+    AdminClusterPage:
+      description: Paginated non-sensitive cluster inventory with node health totals.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminClusterPage'}}
+    AdminCoreNodePage:
+      description: Paginated non-sensitive Core-node inventory with latest desired and observed state.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminCoreNodePage'}}
+    AdminNodeIdentityPage:
+      description: Deterministically paginated registered node identities.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminNodeIdentityPage'}}
+    AdminPeerPage:
+      description: Server-paginated administrator connection history.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminPeerPage'}}
+    AdminAuditLogPage:
+      description: Server-paginated immutable audit history.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminAuditLogPage'}}
+    AdminMeshPage:
+      description: Server-paginated administrator mesh list.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminMeshPage'}}
+    AdminExtensionOriginPage:
+      description: Server-paginated trusted browser-extension origin list.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties: {ok: {const: true}, data: {$ref: '#/components/schemas/AdminExtensionOriginPage'}}
+    ConnectionConfiguration:
+      description: Sensitive connection configuration; clients must not persist it beyond tunnel setup.
+      headers:
+        Cache-Control:
+          schema: {type: string, const: no-store}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ConnectionConfigurationEnvelope'}
+    ProxyCredential:
+      description: Short-lived proxy credential bound to one device, server and cluster.
+      headers:
+        Cache-Control:
+          schema: {type: string, const: no-store}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ProxyCredentialEnvelope'}
+    TunnelCredential:
+      description: Short-lived WSS or MASQUE credential bound to the active peer device, server and cluster.
+      headers:
+        Cache-Control:
+          schema: {type: string, const: no-store}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/TunnelCredentialEnvelope'}
+    BadRequest: {description: Invalid request., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    Unauthorized: {description: Missing or invalid authentication., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    Forbidden: {description: Authenticated but not allowed., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    NotFound: {description: Resource not found., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    Conflict:
+      description: Current state or quota conflicts with the request.
+      headers:
+        Retry-After:
+          description: Optional delay in seconds before retrying an operation that is still in progress.
+          schema: {type: integer, minimum: 1}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    Gone: {description: Resource is no longer active., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    UnprocessableEntity: {description: Semantically invalid operation., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    TooManyRequests: {description: Rate limit exceeded., headers: {Retry-After: {schema: {type: integer}}}, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    InternalError: {description: Safe production error., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    BadGateway: {description: Upstream or node operation failed., content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    ServiceUnavailable:
+      description: Required capability or dependency is unavailable.
+      headers:
+        Retry-After:
+          description: Optional delay in seconds before retrying a pending cleanup.
+          schema: {type: integer, minimum: 1}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}

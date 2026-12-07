@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 
 	"github.com/goastian/midori-vpn-core/internal/auth"
 	"github.com/goastian/midori-vpn-core/internal/config"
@@ -21,11 +21,11 @@ import (
 func testJWKS(t *testing.T, privKey *rsa.PrivateKey) *auth.JWKSProvider {
 	t.Helper()
 
-	pubKeyJWK, err := jwk.FromRaw(privKey.Public())
+	pubKeyJWK, err := jwk.Import(privKey.Public())
 	if err != nil {
-		t.Fatalf("jwk.FromRaw: %v", err)
+		t.Fatalf("jwk.Import: %v", err)
 	}
-	_ = pubKeyJWK.Set(jwk.AlgorithmKey, jwa.RS256)
+	_ = pubKeyJWK.Set(jwk.AlgorithmKey, jwa.RS256())
 	_ = pubKeyJWK.Set(jwk.KeyIDKey, "test-key-1")
 
 	set := jwk.NewSet()
@@ -49,6 +49,7 @@ func testJWKS(t *testing.T, privKey *rsa.PrivateKey) *auth.JWKSProvider {
 	if err != nil {
 		t.Fatalf("NewJWKSProvider: %v", err)
 	}
+	t.Cleanup(provider.Close)
 	return provider
 }
 
@@ -59,14 +60,14 @@ func signToken(t *testing.T, privKey *rsa.PrivateKey, claims map[string]interfac
 		_ = builder.Set(k, v)
 	}
 
-	privJWK, err := jwk.FromRaw(privKey)
+	privJWK, err := jwk.Import(privKey)
 	if err != nil {
-		t.Fatalf("jwk.FromRaw priv: %v", err)
+		t.Fatalf("jwk.Import priv: %v", err)
 	}
-	_ = privJWK.Set(jwk.AlgorithmKey, jwa.RS256)
+	_ = privJWK.Set(jwk.AlgorithmKey, jwa.RS256())
 	_ = privJWK.Set(jwk.KeyIDKey, "test-key-1")
 
-	signed, err := jwt.Sign(builder, jwt.WithKey(jwa.RS256, privJWK))
+	signed, err := jwt.Sign(builder, jwt.WithKey(jwa.RS256(), privJWK))
 	if err != nil {
 		t.Fatalf("jwt.Sign: %v", err)
 	}
@@ -80,13 +81,15 @@ func TestValidateTokenOnly_ValidToken(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
-		"iss": "https://auth.test.local",
-		"sub": "user-123",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"iat": time.Now().Unix(),
+		"iss":    "https://auth.test.local",
+		"sub":    "user-123",
+		"aud":    []string{"vpn-client"},
+		"exp":    time.Now().Add(time.Hour).Unix(),
+		"iat":    time.Now().Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	if !auth.ValidateTokenOnly(cfg, jwks, token) {
@@ -101,13 +104,15 @@ func TestValidateTokenOnly_WrongIssuer(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
-		"iss": "https://evil.example.com",
-		"sub": "user-123",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"iat": time.Now().Unix(),
+		"iss":    "https://evil.example.com",
+		"aud":    []string{"vpn-client"},
+		"sub":    "user-123",
+		"exp":    time.Now().Add(time.Hour).Unix(),
+		"iat":    time.Now().Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	if auth.ValidateTokenOnly(cfg, jwks, token) {
@@ -122,13 +127,15 @@ func TestValidateTokenOnly_ExpiredToken(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
-		"iss": "https://auth.test.local",
-		"sub": "user-123",
-		"exp": time.Now().Add(-time.Hour).Unix(),
-		"iat": time.Now().Add(-2 * time.Hour).Unix(),
+		"iss":    "https://auth.test.local",
+		"sub":    "user-123",
+		"exp":    time.Now().Add(-time.Hour).Unix(),
+		"aud":    []string{"vpn-client"},
+		"iat":    time.Now().Add(-2 * time.Hour).Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	if auth.ValidateTokenOnly(cfg, jwks, token) {
@@ -143,15 +150,17 @@ func TestValidateTokenOnly_InvalidSignature(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	// Sign with a different key
 	otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
 	token := signToken(t, otherKey, map[string]interface{}{
-		"iss": "https://auth.test.local",
-		"sub": "user-123",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"iat": time.Now().Unix(),
+		"iss":    "https://auth.test.local",
+		"sub":    "user-123",
+		"aud":    []string{"vpn-client"},
+		"exp":    time.Now().Add(time.Hour).Unix(),
+		"iat":    time.Now().Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	if auth.ValidateTokenOnly(cfg, jwks, token) {
@@ -166,14 +175,15 @@ func TestValidateTokenAndExtractClaims_Valid(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
 		"iss":    "https://auth.test.local",
 		"sub":    "user-456",
+		"aud":    []string{"vpn-client"},
 		"exp":    time.Now().Add(time.Hour).Unix(),
 		"iat":    time.Now().Unix(),
-		"groups": []string{"plan-pro", "vpn-admins"},
+		"groups": []string{"plan-pro", "vpn-admins", "vpn-users"},
 	})
 
 	claims, err := auth.ValidateTokenAndExtractClaims(cfg, jwks, token)
@@ -183,8 +193,8 @@ func TestValidateTokenAndExtractClaims_Valid(t *testing.T) {
 	if claims.Subject != "user-456" {
 		t.Errorf("expected subject 'user-456', got %q", claims.Subject)
 	}
-	if len(claims.Groups) != 2 {
-		t.Errorf("expected 2 groups, got %d", len(claims.Groups))
+	if len(claims.Groups) != 3 {
+		t.Errorf("expected 3 groups, got %d", len(claims.Groups))
 	}
 }
 
@@ -195,12 +205,14 @@ func TestValidateTokenAndExtractClaims_MissingSub(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
-		"iss": "https://auth.test.local",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"iat": time.Now().Unix(),
+		"iss":    "https://auth.test.local",
+		"exp":    time.Now().Add(time.Hour).Unix(),
+		"aud":    []string{"vpn-client"},
+		"iat":    time.Now().Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	_, err = auth.ValidateTokenAndExtractClaims(cfg, jwks, token)
@@ -216,13 +228,15 @@ func TestValidateTokenAndExtractClaims_WrongIssuer(t *testing.T) {
 	}
 
 	jwks := testJWKS(t, privKey)
-	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local"}
+	cfg := &config.Config{AuthentikIssuer: "https://auth.test.local", AuthentikClientID: "vpn-client"}
 
 	token := signToken(t, privKey, map[string]interface{}{
-		"iss": "https://wrong.issuer.com",
-		"sub": "user-789",
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"iat": time.Now().Unix(),
+		"iss":    "https://wrong.issuer.com",
+		"aud":    []string{"vpn-client"},
+		"sub":    "user-789",
+		"exp":    time.Now().Add(time.Hour).Unix(),
+		"iat":    time.Now().Unix(),
+		"groups": []string{"vpn-users"},
 	})
 
 	_, err = auth.ValidateTokenAndExtractClaims(cfg, jwks, token)
@@ -254,6 +268,19 @@ func TestJWTMiddleware_MissingAuthHeader(t *testing.T) {
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", rr.Code)
+	}
+	var response struct {
+		OK   bool   `json:"ok"`
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.OK || response.Code != "unauthorized" {
+		t.Fatalf("unexpected error envelope: %#v", response)
+	}
+	if got := rr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
 	}
 }
 

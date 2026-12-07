@@ -1,0 +1,20 @@
+# Replace only the VPN provider's profile mapping, not the shared default.
+# Active authenticated VPN users receive free admission. Billing never grants
+# administrator membership and paid-plan expiry never removes free admission.
+if not request.user.is_authenticated or not request.user.is_active:
+    return {}
+
+groups = [group.name for group in request.user.groups.all()]
+if "vpn-users" not in groups:
+    groups.append("vpn-users")
+
+avatar = request.user.avatar
+return delete_none_values({
+    "name": request.user.name,
+    "given_name": ak_obj_attr(request.user, "given_name", "name"),
+    "family_name": ak_obj_attr(request.user, "family_name"),
+    "preferred_username": request.user.username,
+    "nickname": request.user.username,
+    "groups": groups,
+    "picture": avatar if avatar and not avatar.startswith("data:") else None,
+})

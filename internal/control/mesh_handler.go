@@ -2,8 +2,9 @@ package control
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/goastian/midori-vpn-core/internal/auth"
+	"github.com/goastian/midori-vpn-core/internal/clientip"
+	"github.com/goastian/midori-vpn-core/internal/httpx"
 	"github.com/goastian/midori-vpn-core/internal/models"
 	"github.com/goastian/midori-vpn-core/internal/repo"
 	"github.com/goastian/midori-vpn-core/internal/respond"
@@ -23,6 +26,16 @@ import (
 )
 
 const publicMeshNameFormat = "Servidor Comunitario %s [%s]"
+const unknownOriginCountry = "ZZ"
+
+const originCountryUnavailableCode = "origin_country_unavailable"
+
+var errOriginCountryUnavailable = errors.New("public origin country is temporarily unavailable; try again later")
+
+const (
+	meshNameMaxLen   = 80
+	maxMeshesPerUser = 10
+)
 
 // ipCountryMemCache is a process-level in-memory cache for IP→country lookups.
 // Entries expire after 30 days; the cache is also persisted to/loaded from the
@@ -38,12 +51,14 @@ type ipCacheEntry struct {
 }
 
 type MeshHandler struct {
-	meshRepo  *repo.MeshRepo
-	peerRepo  *repo.PeerRepo
-	auditRepo *repo.AuditRepo
-	wgMgr     *wg.Manager
-	hub       *WSHub
-	pool      *pgxpool.Pool
+	meshRepo       *repo.MeshRepo
+	peerRepo       *repo.PeerRepo
+	auditRepo      *repo.AuditRepo
+	wgMgr          *wg.Manager
+	hub            *WSHub
+	pool           *pgxpool.Pool
+	geoClient      *http.Client
+	trustedProxies clientip.TrustedProxies
 
 	// autoMeshLocks serializes ensureAutoMesh per user so concurrent
 	// activate calls (e.g. agent restart racing with OAuth callback)
@@ -51,14 +66,20 @@ type MeshHandler struct {
 	autoMeshLocks sync.Map // map[uuid.UUID]*sync.Mutex
 }
 
-func NewMeshHandler(pool *pgxpool.Pool, wgMgr *wg.Manager, hub *WSHub) *MeshHandler {
+func NewMeshHandler(pool *pgxpool.Pool, wgMgr *wg.Manager, hub *WSHub, trustedProxies ...string) *MeshHandler {
+	trustedRaw := ""
+	if len(trustedProxies) > 0 {
+		trustedRaw = trustedProxies[0]
+	}
 	return &MeshHandler{
-		meshRepo:  repo.NewMeshRepo(pool),
-		peerRepo:  repo.NewPeerRepo(pool),
-		auditRepo: repo.NewAuditRepo(pool),
-		wgMgr:     wgMgr,
-		hub:       hub,
-		pool:      pool,
+		meshRepo:       repo.NewMeshRepo(pool),
+		peerRepo:       repo.NewPeerRepo(pool),
+		auditRepo:      repo.NewAuditRepo(pool),
+		wgMgr:          wgMgr,
+		hub:            hub,
+		pool:           pool,
+		geoClient:      httpx.NewClient(5 * time.Second),
+		trustedProxies: clientip.ParseTrustedProxies(trustedRaw),
 	}
 }
 
@@ -122,11 +143,67 @@ func (h *MeshHandler) memberUserIDs(ctx context.Context, meshID uuid.UUID) []str
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// POST /mesh — manual mesh creation is no longer supported
+// POST /mesh — create a named Mesh network.
 // ═══════════════════════════════════════════════════════════════════════════
 
+type createMeshRequest struct {
+	Name                 string `json:"name"`
+	Description          string `json:"description"`
+	MaxMembers           int    `json:"max_members"`
+	InviteExpiresInHours int    `json:"invite_expires_in_hours"`
+}
+
 func (h *MeshHandler) CreateMesh(w http.ResponseWriter, r *http.Request) {
-	respond.JsonError(w, "manual mesh creation is disabled", http.StatusGone)
+	user := auth.GetUser(r)
+	var req createMeshRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respond.JsonError(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		respond.JsonError(w, "name is required", http.StatusBadRequest)
+		return
+	}
+	if len(req.Name) > meshNameMaxLen {
+		respond.JsonError(w, "name is too long", http.StatusBadRequest)
+		return
+	}
+	if req.MaxMembers <= 0 || req.MaxMembers > 250 {
+		req.MaxMembers = 10
+	}
+	owned, err := h.meshRepo.CountByOwner(r.Context(), user.ID)
+	if err != nil {
+		respond.JsonError(w, "failed to check mesh quota", http.StatusInternalServerError)
+		return
+	}
+	if owned >= maxMeshesPerUser {
+		respond.JsonError(w, "mesh network limit reached", http.StatusConflict)
+		return
+	}
+	subnet, err := h.meshRepo.NextAvailableSubnet(r.Context())
+	if err != nil {
+		respond.JsonError(w, "no mesh subnets available", http.StatusServiceUnavailable)
+		return
+	}
+	mesh := &models.MeshNetwork{Name: req.Name, Description: strings.TrimSpace(req.Description), OwnerID: user.ID, Subnet: subnet, MaxMembers: req.MaxMembers}
+	if req.InviteExpiresInHours > 0 {
+		exp := time.Now().UTC().Add(time.Duration(req.InviteExpiresInHours) * time.Hour)
+		mesh.InviteExpiresAt = &exp
+	}
+	if err := h.meshRepo.Create(r.Context(), mesh); err != nil {
+		respond.JsonError(w, "failed to create mesh network", http.StatusInternalServerError)
+		return
+	}
+	member := &models.MeshMember{UserID: user.ID}
+	if err := h.meshRepo.AddMember(r.Context(), mesh.ID, member); err != nil {
+		_ = h.meshRepo.Delete(r.Context(), mesh.ID)
+		respond.JsonError(w, "failed to initialize mesh membership", http.StatusInternalServerError)
+		return
+	}
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.create", map[string]interface{}{"mesh_id": mesh.ID}, r.RemoteAddr)
+	h.broadcastMeshListChanged()
+	respond.JsonOK(w, mesh, http.StatusCreated)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -134,7 +211,8 @@ func (h *MeshHandler) CreateMesh(w http.ResponseWriter, r *http.Request) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (h *MeshHandler) ListMyMeshes(w http.ResponseWriter, r *http.Request) {
-	meshes, err := h.meshRepo.ListPublicDirectory(r.Context())
+	user := auth.GetUser(r)
+	meshes, err := h.meshRepo.ListByUser(r.Context(), user.ID)
 	if err != nil {
 		slog.Error("mesh: list error", "error", err)
 		respond.JsonError(w, "failed to list mesh networks", http.StatusInternalServerError)
@@ -143,12 +221,12 @@ func (h *MeshHandler) ListMyMeshes(w http.ResponseWriter, r *http.Request) {
 	if meshes == nil {
 		meshes = []models.MeshNetwork{}
 	}
-	publicMeshes := make([]publicMeshNetwork, 0, len(meshes))
 	for i := range meshes {
-		publicMeshes = append(publicMeshes, toPublicMeshNetwork(meshes[i]))
+		if meshes[i].OwnerID != user.ID {
+			meshes[i].InviteCode = ""
+		}
 	}
-
-	respond.JsonOK(w, publicMeshes, http.StatusOK)
+	respond.JsonOK(w, meshes, http.StatusOK)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -161,6 +239,7 @@ type meshDetailResponse struct {
 }
 
 func (h *MeshHandler) GetMesh(w http.ResponseWriter, r *http.Request) {
+	user := auth.GetUser(r)
 	meshID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		respond.JsonError(w, "invalid mesh id", http.StatusBadRequest)
@@ -172,9 +251,12 @@ func (h *MeshHandler) GetMesh(w http.ResponseWriter, r *http.Request) {
 		respond.JsonError(w, "mesh not found", http.StatusNotFound)
 		return
 	}
-	if !isValidPublicMesh(mesh) {
-		respond.JsonError(w, "mesh not found", http.StatusNotFound)
+	if _, err := h.meshRepo.GetMember(r.Context(), meshID, user.ID); err != nil && mesh.OwnerID != user.ID {
+		respond.JsonError(w, "not a member of this mesh", http.StatusForbidden)
 		return
+	}
+	if mesh.OwnerID != user.ID {
+		mesh.InviteCode = ""
 	}
 
 	members, err := h.meshRepo.ListMembers(r.Context(), meshID)
@@ -187,11 +269,53 @@ func (h *MeshHandler) GetMesh(w http.ResponseWriter, r *http.Request) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// POST /mesh/join — manual mesh invites are no longer supported
+// POST /mesh/join — join a mesh using a time-limited invitation.
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (h *MeshHandler) JoinMesh(w http.ResponseWriter, r *http.Request) {
-	respond.JsonError(w, "manual mesh invites are disabled", http.StatusGone)
+	user := auth.GetUser(r)
+	var req struct {
+		InviteCode string `json:"invite_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respond.JsonError(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	req.InviteCode = strings.TrimSpace(req.InviteCode)
+	if _, err := uuid.Parse(req.InviteCode); err != nil {
+		respond.JsonError(w, "invalid invite_code format", http.StatusBadRequest)
+		return
+	}
+	mesh, err := h.meshRepo.GetByInviteCode(r.Context(), req.InviteCode)
+	if err != nil {
+		respond.JsonError(w, "invalid or expired invite code", http.StatusNotFound)
+		return
+	}
+	if !mesh.IsActive {
+		respond.JsonError(w, "mesh network is inactive", http.StatusGone)
+		return
+	}
+	if _, err := h.meshRepo.GetMember(r.Context(), mesh.ID, user.ID); err == nil {
+		respond.JsonError(w, "already a member of this mesh", http.StatusConflict)
+		return
+	}
+	count, err := h.meshRepo.CountMembers(r.Context(), mesh.ID)
+	if err != nil {
+		respond.JsonError(w, "failed to check member count", http.StatusInternalServerError)
+		return
+	}
+	if count >= mesh.MaxMembers {
+		respond.JsonError(w, "mesh network is full", http.StatusConflict)
+		return
+	}
+	member := &models.MeshMember{UserID: user.ID}
+	if err := h.meshRepo.AddMember(r.Context(), mesh.ID, member); err != nil {
+		respond.JsonError(w, "failed to join mesh", http.StatusInternalServerError)
+		return
+	}
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.join", map[string]interface{}{"mesh_id": mesh.ID}, r.RemoteAddr)
+	h.broadcastMeshListChanged()
+	respond.JsonOK(w, member, http.StatusCreated)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -242,7 +366,7 @@ func (h *MeshHandler) LeaveMesh(w http.ResponseWriter, r *http.Request) {
 			respond.JsonError(w, "failed to delete mesh", http.StatusInternalServerError)
 			return
 		}
-		h.auditRepo.Log(r.Context(), &user.ID, "mesh.delete",
+		h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.delete",
 			map[string]interface{}{"mesh_id": meshID}, r.RemoteAddr)
 
 		// Notify former members that the mesh is gone.
@@ -280,7 +404,7 @@ func (h *MeshHandler) LeaveMesh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.auditRepo.Log(r.Context(), &user.ID, "mesh.leave",
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.leave",
 		map[string]interface{}{"mesh_id": meshID}, r.RemoteAddr)
 
 	// Notify remaining members that this user left.
@@ -360,12 +484,12 @@ func (h *MeshHandler) ActivateNode(w http.ResponseWriter, r *http.Request) {
 	mesh, member, created, err := h.ensureAutoMesh(r.Context(), r, user)
 	if err != nil {
 		slog.Warn("mesh: activate node failed", "error", err)
-		respond.JsonError(w, err.Error(), http.StatusUnprocessableEntity)
+		writeAutoMeshError(w, err)
 		return
 	}
 	h.attachMemberToActivePeer(r.Context(), user.ID, mesh.ID, member.MeshIP)
 
-	h.auditRepo.Log(r.Context(), &user.ID, "mesh.node.activate",
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.node.activate",
 		map[string]interface{}{"mesh_id": mesh.ID, "mesh_ip": member.MeshIP}, r.RemoteAddr)
 	if created {
 		h.broadcastMeshListChanged()
@@ -398,6 +522,9 @@ func isValidCountryCode(code string) bool {
 }
 
 func meshNameForCountry(country string) string {
+	if country == unknownOriginCountry {
+		return "Servidor Comunitario [Global]"
+	}
 	return fmt.Sprintf(publicMeshNameFormat, countryFlag(country), country)
 }
 
@@ -431,8 +558,8 @@ func statusCreated(created bool) int {
 // Unknown/private origins are rejected so "[XX]" is never persisted.
 func (h *MeshHandler) countryFromIP(ctx context.Context, ip string) (string, error) {
 	parsed := net.ParseIP(ip)
-	if parsed == nil || parsed.IsLoopback() || parsed.IsPrivate() {
-		return "", fmt.Errorf("could not determine public origin country")
+	if parsed == nil || !parsed.IsGlobalUnicast() || parsed.IsLoopback() || parsed.IsPrivate() {
+		return "", errOriginCountryUnavailable
 	}
 
 	// 1. In-memory cache
@@ -459,19 +586,25 @@ func (h *MeshHandler) countryFromIP(ctx context.Context, ip string) (string, err
 	}
 
 	// 3. Remote geo-IP API (ipapi.co)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("https://ipapi.co/%s/country/", ip))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://ipapi.co/%s/country/", ip), nil)
+	if err != nil {
+		return "", errOriginCountryUnavailable
+	}
+	resp, err := h.geoClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("could not determine public origin country")
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return "", errOriginCountryUnavailable
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8))
+	body, err := httpx.ReadBody(resp.Body, 64)
 	if err != nil {
-		return "", fmt.Errorf("could not determine public origin country")
+		return "", errOriginCountryUnavailable
 	}
 	code := strings.ToUpper(strings.TrimSpace(string(body)))
 	if !isValidCountryCode(code) {
-		return "", fmt.Errorf("could not determine public origin country")
+		return "", errOriginCountryUnavailable
 	}
 
 	// Persist to in-memory cache
@@ -497,27 +630,6 @@ func (h *MeshHandler) countryFromIP(ctx context.Context, ip string) (string, err
 	return code, nil
 }
 
-// realIP extracts the client IP from X-Forwarded-For or RemoteAddr.
-func realIP(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		return cf
-	}
-	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-		return xrip
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[0]); ip != "" {
-			return ip
-		}
-	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if ip == "" {
-		return r.RemoteAddr
-	}
-	return ip
-}
-
 func (h *MeshHandler) ensureAutoMesh(ctx context.Context, r *http.Request, u *models.User) (*models.MeshNetwork, *models.MeshMember, bool, error) {
 	// Serialize per user so concurrent activate calls cannot both miss the
 	// existing session mesh and race to create duplicates.
@@ -526,7 +638,7 @@ func (h *MeshHandler) ensureAutoMesh(ctx context.Context, r *http.Request, u *mo
 	lock.Lock()
 	defer lock.Unlock()
 
-	originIP := realIP(r)
+	originIP := clientip.RealIP(r, h.trustedProxies)
 	meshes, err := h.meshRepo.ListByUser(ctx, u.ID)
 	if err == nil {
 		for i := range meshes {
@@ -557,9 +669,13 @@ func (h *MeshHandler) ensureAutoMesh(ctx context.Context, r *http.Request, u *mo
 		}
 	}
 
-	country, err := h.countryFromIP(ctx, originIP)
-	if err != nil {
-		return nil, nil, false, err
+	country, countryErr := h.countryFromIP(ctx, originIP)
+	if countryErr != nil {
+		// Geo-IP is discovery metadata, not a prerequisite for encrypted Mesh.
+		// Provision a neutral global session and refresh its origin on a later
+		// activation when the provider/cache becomes available.
+		country = unknownOriginCountry
+		slog.Warn("auto-mesh: origin country unavailable; using global session")
 	}
 
 	subnet, err := h.meshRepo.NextAvailableSubnet(ctx)
@@ -622,18 +738,26 @@ func (h *MeshHandler) AutoMesh(w http.ResponseWriter, r *http.Request) {
 	mesh, member, created, err := h.ensureAutoMesh(r.Context(), r, u)
 	if err != nil {
 		slog.Warn("auto-mesh: could not provision", "error", err)
-		respond.JsonError(w, err.Error(), http.StatusUnprocessableEntity)
+		writeAutoMeshError(w, err)
 		return
 	}
 	h.attachMemberToActivePeer(r.Context(), u.ID, mesh.ID, member.MeshIP)
 
-	h.auditRepo.Log(r.Context(), &u.ID, "mesh.auto.create",
+	h.auditRepo.LogBestEffort(r.Context(), &u.ID, "mesh.auto.create",
 		map[string]interface{}{"mesh_id": mesh.ID, "country": mesh.CountryCode}, r.RemoteAddr)
 	if created {
 		h.broadcastMeshListChanged()
 	}
 
 	respond.JsonOK(w, mesh, statusCreated(created))
+}
+
+func writeAutoMeshError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errOriginCountryUnavailable) {
+		respond.JsonErrorCode(w, errOriginCountryUnavailable.Error(), originCountryUnavailableCode, http.StatusServiceUnavailable)
+		return
+	}
+	respond.JsonError(w, err.Error(), http.StatusUnprocessableEntity)
 }
 
 // DELETE /mesh/auto — delete all session meshes for this user (logout/close)
@@ -669,7 +793,7 @@ func (h *MeshHandler) DeleteAutoMesh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.auditRepo.Log(r.Context(), &u.ID, "mesh.auto.delete",
+	h.auditRepo.LogBestEffort(r.Context(), &u.ID, "mesh.auto.delete",
 		map[string]interface{}{"deleted": deleted}, r.RemoteAddr)
 	if deleted > 0 {
 		h.broadcastMeshListChanged()
@@ -683,7 +807,42 @@ func (h *MeshHandler) DeleteAutoMesh(w http.ResponseWriter, r *http.Request) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (h *MeshHandler) RegenerateInvite(w http.ResponseWriter, r *http.Request) {
-	respond.JsonError(w, "manual mesh invites are disabled", http.StatusGone)
+	user := auth.GetUser(r)
+	meshID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		respond.JsonError(w, "invalid mesh id", http.StatusBadRequest)
+		return
+	}
+	mesh, err := h.meshRepo.GetByID(r.Context(), meshID)
+	if err != nil {
+		respond.JsonError(w, "mesh not found", http.StatusNotFound)
+		return
+	}
+	if mesh.OwnerID != user.ID {
+		respond.JsonError(w, "only the mesh owner can regenerate the invite code", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		ExpiresInHours int `json:"expires_in_hours"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			respond.JsonError(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+	}
+	var expiresAt *time.Time
+	if req.ExpiresInHours > 0 {
+		exp := time.Now().UTC().Add(time.Duration(req.ExpiresInHours) * time.Hour)
+		expiresAt = &exp
+	}
+	code, expiry, err := h.meshRepo.RegenerateInviteCode(r.Context(), meshID, expiresAt)
+	if err != nil {
+		respond.JsonError(w, "failed to regenerate invite code", http.StatusInternalServerError)
+		return
+	}
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.invite.regenerate", map[string]interface{}{"mesh_id": meshID}, r.RemoteAddr)
+	respond.JsonOK(w, map[string]interface{}{"invite_code": code, "invite_expires_at": expiry}, http.StatusOK)
 }
 
 // DELETE /mesh/node — deactivate; leaves or deletes every mesh the user belongs to
@@ -714,7 +873,7 @@ func (h *MeshHandler) DeactivateNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.auditRepo.Log(r.Context(), &user.ID, "mesh.node.deactivate", nil, r.RemoteAddr)
+	h.auditRepo.LogBestEffort(r.Context(), &user.ID, "mesh.node.deactivate", nil, r.RemoteAddr)
 	h.broadcastMeshListChanged()
 	respond.JsonOK(w, meshNodeStatus{Active: false, Peers: []nodeP{}}, http.StatusOK)
 }
