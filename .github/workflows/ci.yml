@@ -76,7 +76,9 @@ jobs:
       - name: Run unit and integration tests with Race Detector
         run: |
           set -euo pipefail
-          go test -json -race ./cmd/... ./internal/... | tee "$RUNNER_TEMP/core-tests.jsonl"
+          # Integration packages share PostgreSQL; fleet-wide queries can see
+          # another package's fixtures while it is still running.
+          go test -p 1 -json -race ./cmd/... ./internal/... | tee "$RUNNER_TEMP/core-tests.jsonl"
           jq -e -s '
             any(.[]; .Package == "github.com/goastian/midori-vpn-core/internal/repo" and .Action == "pass" and has("Test")) and
             any(.[]; .Package == "github.com/goastian/midori-vpn-core/internal/control" and .Action == "pass" and has("Test")) and
