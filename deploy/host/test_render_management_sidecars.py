@@ -105,6 +105,27 @@ class SidecarRendererTest(unittest.TestCase):
                 with self.assertRaises((ValueError, KeyError)):
                     sidecars.validate(cfg)
 
+    def test_usa_routes_keep_separate_serials_and_fixed_destinations(self):
+        principal = settings()
+        principal["MANAGEMENT_PQ_USA_CLIENT_SERIAL"] = "33"
+        principal["MANAGEMENT_TLS_LOCAL_ROUTES"] += ",https://10.254.240.3:8443=127.0.0.1:24448"
+        _, config, unit = self.render(principal)
+        self.assertIn("~*^0*22$ 1; ~*^0*33$ 1;", config)
+        self.assertIn("proxy_ssl_name 10.254.240.3;", config)
+        self.assertIn("to-usa-server.key:/local/to-usa-server.key:ro,z", unit)
+        principal["MANAGEMENT_PQ_USA_CLIENT_SERIAL"] = "0022"
+        with self.assertRaises(ValueError):
+            sidecars.validate(principal)
+
+        usa = settings("regional")
+        usa["MANAGEMENT_HOST_BIND"] = "10.254.240.3"
+        for key in ("MANAGEMENT_TLS_CERT", "MANAGEMENT_TLS_KEY"):
+            usa[key] = usa[key].replace("/regional-server.", "/usa-server.")
+        _, config, unit = self.render(usa)
+        self.assertIn("proxy_pass https://10.254.240.1:8443;", config)
+        self.assertIn("usa-client.key:/pq/usa-client.key:ro,z", unit)
+        self.assertNotIn("10.254.240.2", config)
+
     def test_empty_group_and_duplicate_origins_are_rejected(self):
         cfg = settings()
         cfg["MANAGEMENT_PQ_SIDECAR_IMAGE"] = ""

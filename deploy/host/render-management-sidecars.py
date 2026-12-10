@@ -43,6 +43,12 @@ def validate(cfg):
             raise ValueError("Missing sidecar setting: " + key)
     role = {"principal": "principal", "core-node": "regional"}[cfg["DEPLOYMENT_PROFILE"]]
     own, peer = ("10.254.240.1", "10.254.240.2") if role == "principal" else ("10.254.240.2", "10.254.240.1")
+    usa_serial = cfg.get("MANAGEMENT_PQ_USA_CLIENT_SERIAL", "")
+    if usa_serial:
+        if role != "principal" or serial(usa_serial) == serial(cfg["MANAGEMENT_PQ_PEER_CLIENT_SERIAL"]):
+            raise ValueError("USA client serial must be distinct and configured only on the principal")
+    if role == "regional" and cfg["MANAGEMENT_HOST_BIND"] == "10.254.240.3":
+        role, own = "usa", "10.254.240.3"
     if cfg["MANAGEMENT_HOST_BIND"] != own or cfg["MANAGEMENT_PEER_ADDRESS"] != peer:
         raise ValueError("Sidecar profile requires the reviewed principal/regional overlay")
     for key in ("MANAGEMENT_PQ_PKI_DIR", "MANAGEMENT_LOCAL_PKI_DIR"):
@@ -54,8 +60,8 @@ def validate(cfg):
     port = cfg["MANAGEMENT_HTTPS_PORT"]
     if not re.fullmatch(r"[1-9][0-9]{3,4}", port) or not 1024 <= int(port) <= 65535:
         raise ValueError("Invalid management port")
-    reserved = {24444, 24445, 24446, 24447, int(port)}
-    if len(reserved) != 5:
+    reserved = {24444, 24445, 24446, 24447, 24448, int(port)}
+    if len(reserved) != 6:
         raise ValueError("Sidecar TCP port collision")
     app_ports = [cfg["VPN_CORE_PORT"], cfg["OBSERVABILITY_MTLS_PORT"]]
     if cfg.get("PROXY_ENABLED") == "true":
@@ -65,6 +71,7 @@ def validate(cfg):
     if any(int(value) in reserved for value in app_ports):
         raise ValueError("Sidecar port collides with an application TCP listener")
     local, pq = cfg["MANAGEMENT_LOCAL_PKI_DIR"], cfg["MANAGEMENT_PQ_PKI_DIR"]
+    backend_role = "regional" if role == "usa" else role
     if local == pq:
         raise ValueError("Local and PQ PKI directories must be distinct")
     expected = {
@@ -75,7 +82,7 @@ def validate(cfg):
         "MANAGEMENT_BACKEND_TLS_CERT": local + "/backend-server.crt",
         "MANAGEMENT_BACKEND_TLS_KEY": local + "/backend-server.key",
         "MANAGEMENT_BACKEND_CLIENT_CA": local + "/root.crt",
-        "MANAGEMENT_BACKEND_ALLOWED_CLIENT_URI": "spiffe://vpn.astian.org/local-management/" + role + "/backend-client",
+        "MANAGEMENT_BACKEND_ALLOWED_CLIENT_URI": "spiffe://vpn.astian.org/local-management/" + backend_role + "/backend-client",
         "MANAGEMENT_TLS_CERT": pq + "/" + role + "-server.crt",
         "MANAGEMENT_TLS_KEY": pq + "/" + role + "-server.key",
     }
@@ -88,6 +95,8 @@ def validate(cfg):
     expected_routes = {"https://" + peer + ":" + port: "127.0.0.1:24444"}
     if role == "principal":
         expected_routes["https://" + own + ":" + port] = "127.0.0.1:24445"
+        if usa_serial:
+            expected_routes["https://10.254.240.3:" + port] = "127.0.0.1:24448"
     if len(parsed) != len(expected_routes) or dict(parsed) != expected_routes:
         raise ValueError("Local routes must match the exact fixed sidecar destinations")
     serial(cfg["MANAGEMENT_PQ_PEER_CLIENT_SERIAL"])
@@ -170,6 +179,8 @@ def render(cfg, directory, runtime):
     local_mounts = {"root.crt", "backend-client.crt", "backend-client.key", "to-principal-server.crt", "to-principal-server.key"}
     if role == "principal":
         local_mounts |= {"to-regional-server.crt", "to-regional-server.key"}
+        if cfg.get("MANAGEMENT_PQ_USA_CLIENT_SERIAL"):
+            local_mounts |= {"to-usa-server.crt", "to-usa-server.key"}
     pq_mounts = {"root.crt"} | {role + "-" + name + suffix for name in ("server", "client") for suffix in (".crt", ".key")}
     text = """worker_processes 1;
 master_process off;
@@ -191,7 +202,11 @@ http {
     scgi_temp_path /tmp/scgi;
 """
     for variable, key in (("caller_ok", "MANAGEMENT_LOCAL_CALLER_SERIAL"), ("peer_ok", "MANAGEMENT_PQ_PEER_CLIENT_SERIAL")):
-        text += "    map $ssl_client_serial $" + variable + " { default 0; ~*^0*" + serial(cfg[key]) + "$ 1; }\n"
+        accepted = [serial(cfg[key])]
+        if variable == "peer_ok" and cfg.get("MANAGEMENT_PQ_USA_CLIENT_SERIAL"):
+            accepted.append(serial(cfg["MANAGEMENT_PQ_USA_CLIENT_SERIAL"]))
+        entries = "".join(" ~*^0*" + value + "$ 1;" for value in accepted)
+        text += "    map $ssl_client_serial $" + variable + " { default 0;" + entries + " }\n"
     backend = proxy("/local/backend-client", "/local/root.crt", "127.0.0.1")
     text += server("0.0.0.0:" + port, "/pq/" + role + "-server", "/pq/root.crt", "peer_ok",
                    locations("127.0.0.1:24446", role == "principal", backend))
@@ -202,6 +217,10 @@ http {
     if role == "principal":
         text += server("127.0.0.1:24445", "/local/to-principal-server", "/local/root.crt", "caller_ok",
                        locations("127.0.0.1:24446", True, backend))
+        if cfg.get("MANAGEMENT_PQ_USA_CLIENT_SERIAL"):
+            usa = proxy("/pq/principal-client", "/pq/root.crt", "10.254.240.3")
+            text += server("127.0.0.1:24448", "/local/to-usa-server", "/local/root.crt", "caller_ok",
+                           locations("10.254.240.3:" + port, False, usa))
     text += """    server {
         listen 127.0.0.1:24447;
         location = /livez { return 204; }
