@@ -15,9 +15,11 @@ import (
 
 type proxyPlan struct {
 	PlanSlug           string     `json:"plan_slug"`
+	UsageAvailable     bool       `json:"usage_available"`
 	UnlimitedUntil     *time.Time `json:"unlimited_until,omitempty"`
 	OnboardingRequired bool       `json:"onboarding_required"`
-	UsedBytes          int64      `json:"used_bytes"`
+	UsedBytes          *int64     `json:"used_bytes,omitempty"`
+	TransferredBytes   *int64     `json:"transferred_bytes,omitempty"`
 	LimitBytes         int64      `json:"limit_bytes"`
 	ResetsAt           time.Time  `json:"resets_at"`
 	UpgradeURL         string     `json:"upgrade_url,omitempty"`
@@ -48,11 +50,11 @@ func (h *Handler) proxyEntitlement(ctx context.Context, user *models.User) (stri
 
 func (h *Handler) ProxyPlan(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !h.proxyDataEnabled {
-		respond.JsonOK(w, nil, http.StatusOK)
+	user := auth.GetUser(r)
+	if user == nil {
+		respond.JsonError(w, "not authenticated", http.StatusUnauthorized)
 		return
 	}
-	user := auth.GetUser(r)
 	slug, metered, err := h.proxyEntitlement(r.Context(), user)
 	if err != nil {
 		respondQuotaError(w, "proxy plan unavailable", err)
@@ -74,8 +76,14 @@ func (h *Handler) ProxyPlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	respond.JsonOK(w, proxyPlan{
-		PlanSlug: slug, LimitBytes: status.Limit, UsedBytes: status.Used, ResetsAt: reset, UnlimitedUntil: status.UnlimitedUntil,
+	plan := proxyPlan{
+		PlanSlug: slug, ResetsAt: reset,
 		OnboardingRequired: metered && !status.Chosen, UpgradeURL: h.proxyCheckoutURL,
-	}, http.StatusOK)
+	}
+	if metered && h.proxyDataEnabled {
+		plan.UsageAvailable = true
+		plan.LimitBytes, plan.UsedBytes, plan.TransferredBytes = status.Limit, &status.Used, &status.Transferred
+		plan.UnlimitedUntil = status.UnlimitedUntil
+	}
+	respond.JsonOK(w, plan, http.StatusOK)
 }

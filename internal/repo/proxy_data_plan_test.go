@@ -74,7 +74,7 @@ func TestProxyDataBudgetSerializesConcurrentCharges(t *testing.T) {
 		}
 	}
 	status, err = ledger.Status(ctx, userID, reward.StartsAt)
-	if err != nil || status.Used != capBytes || status.UnlimitedUntil == nil ||
+	if err != nil || status.Used != capBytes || status.Transferred != capBytes+17 || status.UnlimitedUntil == nil ||
 		!status.UnlimitedUntil.Equal(reward.EndsAt) {
 		t.Fatalf("reward status = %+v, %v", status, err)
 	}

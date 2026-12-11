@@ -28,6 +28,7 @@ func ProxyDataPeriod(now time.Time) (time.Time, time.Time) {
 
 type ProxyDataStatus struct {
 	Used           int64
+	Transferred    int64
 	Limit          int64
 	UnlimitedUntil *time.Time
 	Chosen         bool
@@ -60,11 +61,12 @@ func (r *ProxyDataPlanRepo) Status(ctx context.Context, userID uuid.UUID, now ti
 	start, _ := ProxyDataPeriod(now)
 	var status ProxyDataStatus
 	err := r.pool.QueryRow(ctx, `
-        SELECT COALESCE((SELECT used_bytes FROM proxy_data_usage WHERE user_id = $1 AND period_start = $2), 0),
+        SELECT COALESCE(usage.used_bytes, 0), COALESCE(usage.used_bytes + usage.unlimited_bytes, 0),
             allowance.byte_limit, allowance.unlimited_until,
             EXISTS (SELECT 1 FROM proxy_plan_onboarding WHERE user_id = $1)
         FROM (`+proxyAllowance+`) AS allowance
-    `, userID, start, now).Scan(&status.Used, &status.Limit, &status.UnlimitedUntil, &status.Chosen)
+        LEFT JOIN proxy_data_usage AS usage ON usage.user_id = $1 AND usage.period_start = $2
+    `, userID, start, now).Scan(&status.Used, &status.Transferred, &status.Limit, &status.UnlimitedUntil, &status.Chosen)
 	return status, err
 }
 
@@ -78,17 +80,20 @@ func (r *ProxyDataPlanRepo) Charge(ctx context.Context, userID uuid.UUID, now ti
 	var charged int64
 	err := r.pool.QueryRow(ctx, `
         WITH allowance AS (`+proxyAllowance+`), debit AS (
-            INSERT INTO proxy_data_usage (user_id, period_start, used_bytes)
-            SELECT $1, $2, LEAST(byte_limit, $4::bigint)
-            FROM allowance WHERE unlimited_until IS NULL
+            INSERT INTO proxy_data_usage (user_id, period_start, used_bytes, unlimited_bytes)
+            SELECT $1, $2,
+                CASE WHEN unlimited_until IS NULL THEN LEAST(byte_limit, $4::bigint) ELSE 0 END,
+                CASE WHEN unlimited_until IS NULL THEN 0 ELSE $4::bigint END
+            FROM allowance
             ON CONFLICT (user_id, period_start) DO UPDATE
-            SET used_bytes = proxy_data_usage.used_bytes + LEAST($4::bigint, GREATEST(0::bigint,
-                (SELECT byte_limit FROM allowance) - proxy_data_usage.used_bytes))
-            RETURNING new.used_bytes - COALESCE(old.used_bytes, 0) AS charged
+            SET used_bytes = proxy_data_usage.used_bytes + CASE WHEN (SELECT unlimited_until FROM allowance) IS NULL
+                    THEN LEAST($4::bigint, GREATEST(0::bigint, (SELECT byte_limit FROM allowance) - proxy_data_usage.used_bytes))
+                    ELSE 0 END,
+                unlimited_bytes = proxy_data_usage.unlimited_bytes + EXCLUDED.unlimited_bytes
+            RETURNING (new.used_bytes - COALESCE(old.used_bytes, 0)) +
+                (new.unlimited_bytes - COALESCE(old.unlimited_bytes, 0)) AS charged
         )
-        SELECT CASE WHEN unlimited_until IS NOT NULL THEN $4::bigint
-            ELSE (SELECT charged FROM debit) END
-        FROM allowance
+        SELECT charged FROM debit
     `, userID, start, now, requested).Scan(&charged)
 	return charged, err
 }
