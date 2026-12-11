@@ -90,6 +90,17 @@ for direction in up down up; do
   podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
     -f "/migrations/000025_proxy_data_promotions.${direction}.sql" >/dev/null
 done
+podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn -c "
+  INSERT INTO proxy_data_usage (user_id, period_start, used_bytes)
+  VALUES ('10000000-0000-4000-8000-000000000001', '2026-12-01', 42);
+" >/dev/null
+for direction in up down up; do
+  podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
+    -f "/migrations/000026_proxy_data_transferred.${direction}.sql" >/dev/null
+done
+proxy_usage="$(podman exec "${container}" psql -U midori -d midori_vpn -Atc \
+  "SELECT used_bytes, unlimited_bytes FROM proxy_data_usage WHERE user_id = '10000000-0000-4000-8000-000000000001'")"
+[ "${proxy_usage}" = "42|0" ] || { printf 'error: migration 26 did not preserve existing metered usage\n' >&2; exit 1; }
 
 failover_columns="$(podman exec "${container}" psql -U midori -d midori_vpn -Atc \
   "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'vpn_servers' AND column_name = 'probe_url') OR (table_name = 'peer_operations' AND column_name = 'connection_reason'))")"
@@ -543,4 +554,4 @@ schema_mesh_columns="$(podman exec "${container}" psql -U midori -d midori_schem
   "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'mesh_members' AND column_name IN ('peer_id','mesh_ip','joined_at','is_exit_node','proxy_port','proxy_scheme','supports_tcp','supports_udp')")"
 [ "${schema_mesh_columns}" = "8" ] || { printf 'error: consolidated schema created %s of 8 final mesh-member columns\n' "${schema_mesh_columns}" >&2; exit 1; }
 
-printf 'Migration chain 1-25, migrations 9-25 rollback, and consolidated schema verified on PostgreSQL 19.\n'
+printf 'Migration chain 1-26, migrations 9-26 rollback, and consolidated schema verified on PostgreSQL 19.\n'
