@@ -9,8 +9,8 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/lestrrat-go/jwx/v3 v3.5.1
-	github.com/quic-go/masque-go v0.5.0
-	github.com/quic-go/quic-go v0.62.0
+	github.com/quic-go/masque-go v0.6.0
+	github.com/quic-go/quic-go v0.66.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/stretchr/testify v1.12.1
