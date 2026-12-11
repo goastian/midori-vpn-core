@@ -131,6 +131,9 @@ type Handler struct {
 	trustedExtensionRepo  *repo.TrustedExtensionRepo
 	billingClient         *billing.Client
 	billingWebhookSecret  string
+	proxyDataRepo         *repo.ProxyDataPlanRepo
+	proxyDataEnabled      bool
+	proxyCheckoutURL      string
 	wgMgr                 *wg.Manager
 	hub                   *WSHub
 	maxDevicesPerUser     int
@@ -186,6 +189,9 @@ func NewHandlerWithMeshAndDataEncryption(pool *pgxpool.Pool, cfg *config.Config,
 		multiclusterRepo:      repo.NewMulticlusterRepo(pool),
 		billingClient:         billingClient,
 		billingWebhookSecret:  cfg.AstianPaymentWebhookSecret,
+		proxyDataRepo:         repo.NewProxyDataPlanRepo(pool),
+		proxyDataEnabled:      cfg.ProxyDeviceAccessRequired,
+		proxyCheckoutURL:      paymentCheckoutURL(cfg.AstianPaymentURL),
 		wgMgr:                 wgMgr,
 		hub:                   hub,
 		maxDevicesPerUser:     cfg.MaxDevicesPerUser,

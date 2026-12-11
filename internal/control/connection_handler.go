@@ -603,7 +603,26 @@ func (h *Handler) ProxyCredentials(w http.ResponseWriter, r *http.Request) {
 		respond.SafeError(w, "failed to resolve device identity", err, http.StatusInternalServerError)
 		return
 	}
-	proxyToken, err := h.transportTokenSigner.Issue(proxytoken.AudienceVPNProxy, user.ID, device.ID, serverID, clusterID, proxytoken.DefaultTTL)
+	var metered bool
+	if h.proxyDataEnabled {
+		_, metered, err = h.proxyEntitlement(r.Context(), user)
+		if err != nil {
+			respondQuotaError(w, "proxy plan unavailable", err)
+			return
+		}
+		if metered {
+			usage, usageErr := h.proxyDataRepo.Status(r.Context(), user.ID, time.Now())
+			if usageErr != nil {
+				respond.SafeError(w, "could not load proxy usage", usageErr, http.StatusServiceUnavailable)
+				return
+			}
+			if usage.UnlimitedUntil == nil && usage.Used >= usage.Limit {
+				respond.JsonErrorCode(w, "proxy data limit reached", "proxy_data_exhausted", http.StatusForbidden)
+				return
+			}
+		}
+	}
+	proxyToken, err := h.transportTokenSigner.IssueProxy(user.ID, device.ID, serverID, clusterID, metered)
 	if err != nil {
 		respond.SafeError(w, "failed to issue proxy credential", err, http.StatusInternalServerError)
 		return

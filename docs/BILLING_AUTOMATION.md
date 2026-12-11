@@ -74,11 +74,9 @@ paid-through dates. A cancellation still in its paid-through period is not an
 immediate cutoff. Empty entitlements, inactive subscriptions and elapsed
 `ends_at` select free. Entries for another service cannot grant VPN benefits.
 
-The existing free billing defaults are unchanged: one concurrent device. The
-10 GB and location fields in the billing model are **not certification of
-bandwidth, speed or regional enforcement**; those remain separate work.
-Without the Payments integration, the existing `MAX_DEVICES_PER_USER`/five
-device fallback remains unchanged and is not this billing-backed free plan.
+The billing-backed free plan includes one concurrent device. The browser proxy
+uses the allowance configured in Control. Deployments without Payments use
+`MAX_DEVICES_PER_USER` for device admission.
 
 Cached entitlements live at most 15 minutes and never past a supplied paid-through
 timestamp. The `billing:v2:entitlements:` namespace deliberately ignores entries
@@ -96,6 +94,31 @@ do not disconnect live tunnels. Recovery retries the authoritative lookup.
 Existing scoped proxy/tunnel credentials keep their existing lifetime and
 revocation semantics; this change does not claim immediate financial revocation
 of all established proxy connections.
+
+## Browser proxy plans and promotions
+
+Under **Administration → Proxy plans**, an administrator can change the
+monthly allowance for free accounts. Migration 25 sets the initial allowance
+to 2 GB. All browser proxy gateways charge the same account balance through
+the principal's protected management API. The balance renews at the start of
+each calendar month in UTC. Traffic charged by the proxy includes both
+directions. A failed delivery can still count when the proxy charged the
+bytes before the connection failed.
+
+Administrators can schedule an additional allowance or an unlimited promotion
+for all free users. The same options appear under **Proxy rewards** for each
+account. An individual reward defaults to 24 hours of unlimited browsing and
+can start immediately or on a scheduled date. Overlapping data bonuses add
+together. Unlimited promotions pause consumption for their active duration.
+Revoking or ending a promotion reapplies the remaining benefits and current
+monthly allowance. Control records changes in the administrative audit log.
+
+Both gateway profiles need `PROXY_DEVICE_ACCESS_REQUIRED` with a protected
+node connection. Render the management sidecars with `POST /api/v1/node/proxy-data`
+and update the regional gateway build before the principal starts issuing the
+new metered credentials. Apply migrations 24 and 25 on the principal. Use
+Astian Payments checkout to subscribe. Control continues to read paid
+entitlements from the linked Authentik account.
 
 ## Acceptance before enabling
 

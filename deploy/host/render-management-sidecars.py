@@ -119,6 +119,7 @@ def locations(target, principal, upstream):
             "location = /api/v1/node/enroll { limit_except POST { deny all; }",
             "location = /api/v1/node/heartbeat { limit_except POST { deny all; }",
             "location = /api/v1/node/proxy-access { limit_except POST { deny all; }",
+            "location = /api/v1/node/proxy-data { limit_except POST { deny all; }",
             "location = /api/v1/node/desired-state { limit_except GET { deny all; }",
         ]
     return "\n".join(

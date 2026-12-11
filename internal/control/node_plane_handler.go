@@ -31,8 +31,9 @@ import (
 const maxNodePlaneBody = 64 << 10
 
 type NodePlaneHandler struct {
-	repo     *repo.MulticlusterRepo
-	verifier *fleetauth.Verifier
+	repo          *repo.MulticlusterRepo
+	proxyDataRepo *repo.ProxyDataPlanRepo
+	verifier      *fleetauth.Verifier
 }
 
 func NewNodePlaneHandler(pool *pgxpool.Pool, cfg *config.Config) *NodePlaneHandler {
@@ -46,8 +47,9 @@ func NewNodePlaneHandler(pool *pgxpool.Pool, cfg *config.Config) *NodePlaneHandl
 		replayStore = fleetauth.NewMemoryReplayStore()
 	}
 	return &NodePlaneHandler{
-		repo:     repo.NewMulticlusterRepo(pool),
-		verifier: fleetauth.NewVerifier(replayStore),
+		repo:          repo.NewMulticlusterRepo(pool),
+		proxyDataRepo: repo.NewProxyDataPlanRepo(pool),
+		verifier:      fleetauth.NewVerifier(replayStore),
 	}
 }
 

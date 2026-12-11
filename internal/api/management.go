@@ -40,7 +40,7 @@ func ManagementHandler(profile string, original http.Handler, verifier *nodeauth
 		if profile == "principal" {
 			allowed = allowed || (r.Method == http.MethodPost &&
 				(path == "/api/v1/node/enroll" || path == "/api/v1/node/heartbeat" ||
-					path == nodeplane.ProxyAccessPath)) ||
+					path == nodeplane.ProxyAccessPath || path == nodeplane.ProxyDataPath)) ||
 				(r.Method == http.MethodGet && path == "/api/v1/node/desired-state")
 		}
 		if (profile != "principal" && profile != "core-node") || !allowed {

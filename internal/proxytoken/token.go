@@ -51,17 +51,18 @@ var keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 // Claims is the complete signed authorization. Field order is part of the
 // canonical mvpn2 JSON representation and therefore must remain stable.
 type Claims struct {
-	KeyID      string    `json:"kid"`
-	Issuer     string    `json:"iss"`
-	Audience   string    `json:"aud"`
-	UserID     uuid.UUID `json:"user"`
-	DeviceID   uuid.UUID `json:"device"`
-	ServerID   uuid.UUID `json:"server"`
-	ClusterID  uuid.UUID `json:"cluster"`
-	IssuedAt   int64     `json:"iat"`
-	ExpiresAt  int64     `json:"exp"`
-	TokenID    uuid.UUID `json:"jti"`
-	LegacyHMAC bool      `json:"-"`
+	KeyID        string    `json:"kid"`
+	Issuer       string    `json:"iss"`
+	Audience     string    `json:"aud"`
+	UserID       uuid.UUID `json:"user"`
+	DeviceID     uuid.UUID `json:"device"`
+	ServerID     uuid.UUID `json:"server"`
+	ClusterID    uuid.UUID `json:"cluster"`
+	IssuedAt     int64     `json:"iat"`
+	ExpiresAt    int64     `json:"exp"`
+	TokenID      uuid.UUID `json:"jti"`
+	ProxyMetered bool      `json:"proxy_metered,omitempty"`
+	LegacyHMAC   bool      `json:"-"`
 }
 
 type Signer struct {
@@ -90,6 +91,14 @@ func (s *Signer) PublicKey() ed25519.PublicKey {
 }
 
 func (s *Signer) Issue(audience string, userID, deviceID, serverID, clusterID uuid.UUID, ttl time.Duration) (string, error) {
+	return s.issue(audience, userID, deviceID, serverID, clusterID, ttl, false)
+}
+
+func (s *Signer) IssueProxy(userID, deviceID, serverID, clusterID uuid.UUID, metered bool) (string, error) {
+	return s.issue(AudienceVPNProxy, userID, deviceID, serverID, clusterID, DefaultTTL, metered)
+}
+
+func (s *Signer) issue(audience string, userID, deviceID, serverID, clusterID uuid.UUID, ttl time.Duration, metered bool) (string, error) {
 	if s == nil || len(s.privateKey) != ed25519.PrivateKeySize {
 		return "", errors.New("transport credential signer is unavailable")
 	}
@@ -109,6 +118,7 @@ func (s *Signer) Issue(audience string, userID, deviceID, serverID, clusterID uu
 		KeyID: s.keyID, Issuer: s.issuer, Audience: audience,
 		UserID: userID, DeviceID: deviceID, ServerID: serverID, ClusterID: clusterID,
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix(), TokenID: tokenID,
+		ProxyMetered: metered,
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
@@ -214,6 +224,7 @@ func (v *Verifier) Verify(token, audience string, serverID, clusterID uuid.UUID)
 
 func validClaims(claims Claims) bool {
 	return keyIDPattern.MatchString(claims.KeyID) && validIssuer(claims.Issuer) && validAudience(claims.Audience) &&
+		(!claims.ProxyMetered || claims.Audience == AudienceVPNProxy) &&
 		claims.UserID != uuid.Nil && claims.DeviceID != uuid.Nil && claims.ServerID != uuid.Nil && claims.ClusterID != uuid.Nil && claims.TokenID != uuid.Nil &&
 		claims.IssuedAt > 0 && claims.ExpiresAt > claims.IssuedAt && claims.ExpiresAt-claims.IssuedAt <= int64(DefaultTTL/time.Second)
 }

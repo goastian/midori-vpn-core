@@ -190,6 +190,37 @@ paths:
           description: Device, credential or gateway binding denied
         '503':
           description: Authorization state is unavailable
+  /api/v1/node/proxy-data:
+    post:
+      operationId: chargeProxyData
+      tags: [Node plane]
+      description: Charges bytes against the account's shared monthly browser proxy allowance. Available over protected principal management only.
+      security:
+        - NodeSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credential, server_id, cluster_id, bytes]
+              properties:
+                credential: {type: string}
+                server_id: {type: string, format: uuid}
+                cluster_id: {type: string, format: uuid}
+                bytes: {type: integer, minimum: 1, maximum: 131072}
+      responses:
+        '204':
+          description: Number of bytes the gateway may forward from this chunk
+          headers:
+            X-Midori-Proxy-Bytes:
+              required: true
+              schema: {type: integer, minimum: 0, maximum: 131072}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/v1/node/desired-state:
     get:
       operationId: getCoreNodeDesiredState
@@ -414,6 +445,25 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/control/proxy-plan:
+    get:
+      operationId: getProxyPlan
+      tags: [Profile]
+      responses:
+        '200': {$ref: '#/components/responses/ProxyPlan'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/control/proxy-plan/free:
+    post:
+      operationId: chooseFreeProxyPlan
+      tags: [Profile]
+      description: Records the user's choice to continue on the free browser proxy plan. Paid entitlements are managed by Astian Payments.
+      responses:
+        '200': {$ref: '#/components/responses/ProxyPlan'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/v1/control/tunnel-credentials:
     post:
@@ -1185,6 +1235,79 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/admin/proxy-plans:
+    get:
+      operationId: listProxyDataPromotions
+      tags: [Admin]
+      parameters:
+        - name: user_id
+          in: query
+          schema: {type: string, format: uuid}
+          description: Omit to list promotions available to all free accounts.
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    put:
+      operationId: setFreeProxyDataLimit
+      tags: [Admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [free_limit_bytes]
+              properties:
+                free_limit_bytes: {type: integer, minimum: 1, maximum: 1000000000000000}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/proxy-plans/promotions:
+    post:
+      operationId: createProxyDataPromotion
+      tags: [Admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [duration_hours, extra_bytes]
+              properties:
+                request_id: {type: string, format: uuid, description: An idempotency key for this request.}
+                user_id: {type: string, format: uuid}
+                starts_at: {type: string, format: date-time}
+                duration_hours: {type: integer, minimum: 1, maximum: 8784}
+                extra_bytes: {type: integer, minimum: 0, maximum: 1000000000000000, description: Zero grants unlimited data until the promotion ends.}
+                note: {type: string, maxLength: 240}
+      responses:
+        '201': {$ref: '#/components/responses/Created'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/v1/admin/proxy-plans/promotions/{id}:
+    delete:
+      operationId: revokeProxyDataPromotion
+      tags: [Admin]
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/v1/admin/trusted-extension-origins:
     get:
       operationId: listAdminTrustedExtensionOrigins
@@ -2415,6 +2538,26 @@ components:
     DesiredStateCreate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/DesiredStateCreateRequest'}}}}
     ExtensionOriginUpdate: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ExtensionOriginUpdateRequest'}}}}
   responses:
+    ProxyPlan:
+      description: The account's proxy plan. The data field is omitted on deployments without a protected proxy data service.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok]
+            properties:
+              ok: {type: boolean, enum: [true]}
+              data:
+                type: object
+                required: [plan_slug, onboarding_required, used_bytes, limit_bytes, resets_at]
+                properties:
+                  plan_slug: {type: string}
+                  onboarding_required: {type: boolean}
+                  used_bytes: {type: integer, format: int64, minimum: 0}
+                  limit_bytes: {type: integer, format: int64, minimum: 0, description: Zero indicates an unlimited plan.}
+                  resets_at: {type: string, format: date-time}
+                  unlimited_until: {type: string, format: date-time, description: Expiry of the current unlimited promotion, if any.}
+                  upgrade_url: {type: string, format: uri}
     OK:
       description: Successful JSON envelope.
       content: {application/json: {schema: {$ref: '#/components/schemas/SuccessEnvelope'}}}

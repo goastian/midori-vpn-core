@@ -241,6 +241,9 @@ func main() {
 			proxyServer.RequireDeviceAccess(shutdownCtx, func(ctx context.Context, token string) (bool, error) {
 				return nodeClient.CheckProxyAccess(ctx, serverID, clusterID, token)
 			})
+			proxyServer.SetDataMeter(func(ctx context.Context, token string, bytes int64) (int64, error) {
+				return nodeClient.ChargeProxyData(ctx, serverID, clusterID, token, bytes)
+			})
 		}
 		go func() {
 			if err := proxyServer.Start(shutdownCtx); err != nil {

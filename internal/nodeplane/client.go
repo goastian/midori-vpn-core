@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +69,9 @@ func (c *Client) Heartbeat(ctx context.Context, heartbeat HeartbeatRequest) erro
 }
 
 const ProxyAccessPath = "/api/v1/node/proxy-access"
+const ProxyDataPath = "/api/v1/node/proxy-data"
+const ProxyDataHeader = "X-Midori-Proxy-Bytes"
+const MaxProxyDataChunk = 128 * 1024
 
 type ProxyAccessRequest struct {
 	Credential string    `json:"credential"`
@@ -75,9 +79,14 @@ type ProxyAccessRequest struct {
 	ClusterID  uuid.UUID `json:"cluster_id"`
 }
 
+type ProxyDataRequest struct {
+	ProxyAccessRequest
+	Bytes int64 `json:"bytes"`
+}
+
 func (c *Client) CheckProxyAccess(ctx context.Context, serverID, clusterID uuid.UUID, credential string) (bool, error) {
 	request := ProxyAccessRequest{ServerID: serverID, ClusterID: clusterID, Credential: credential}
-	status, err := c.post(ctx, ProxyAccessPath, request, "")
+	status, _, err := c.post(ctx, ProxyAccessPath, request, "")
 	if err != nil {
 		var rejected *ResponseError
 		if errors.As(err, &rejected) && rejected.Status == http.StatusForbidden {
@@ -89,6 +98,22 @@ func (c *Client) CheckProxyAccess(ctx context.Context, serverID, clusterID uuid.
 		return false, fmt.Errorf("unexpected proxy access response status %d", status)
 	}
 	return true, nil
+}
+
+func (c *Client) ChargeProxyData(ctx context.Context, serverID, clusterID uuid.UUID, credential string, bytes int64) (int64, error) {
+	request := ProxyDataRequest{
+		ProxyAccessRequest: ProxyAccessRequest{ServerID: serverID, ClusterID: clusterID, Credential: credential},
+		Bytes:              bytes,
+	}
+	status, headers, err := c.post(ctx, ProxyDataPath, request, "")
+	if err != nil {
+		return 0, err
+	}
+	charged, err := strconv.ParseInt(headers.Get(ProxyDataHeader), 10, 64)
+	if status != http.StatusNoContent || err != nil || charged < 0 || charged > bytes {
+		return 0, errors.New("invalid proxy data grant")
+	}
+	return charged, nil
 }
 
 func (c *Client) FetchDesiredState(ctx context.Context) (*desiredstate.SignedBundle, bool, error) {
@@ -131,39 +156,39 @@ func (c *Client) FetchDesiredState(ctx context.Context) (*desiredstate.SignedBun
 }
 
 func (c *Client) send(ctx context.Context, path string, payload any, bearerToken string) error {
-	_, err := c.post(ctx, path, payload, bearerToken)
+	_, _, err := c.post(ctx, path, payload, bearerToken)
 	return err
 }
 
-func (c *Client) post(ctx context.Context, path string, payload any, bearerToken string) (int, error) {
+func (c *Client) post(ctx context.Context, path string, payload any, bearerToken string) (int, http.Header, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, fmt.Errorf("encode node-plane request: %w", err)
+		return 0, nil, fmt.Errorf("encode node-plane request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("create node-plane request: %w", err)
+		return 0, nil, fmt.Errorf("create node-plane request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 	if err := c.identity.Sign(req, body); err != nil {
-		return 0, fmt.Errorf("sign node-plane request: %w", err)
+		return 0, nil, fmt.Errorf("sign node-plane request: %w", err)
 	}
 	response, err := c.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("send node-plane request: %w", err)
+		return 0, nil, fmt.Errorf("send node-plane request: %w", err)
 	}
 	defer response.Body.Close()
 	responseBody, readErr := httpx.ReadBody(response.Body, 64<<10)
 	if readErr != nil {
-		return 0, fmt.Errorf("read node-plane response: %w", readErr)
+		return 0, nil, fmt.Errorf("read node-plane response: %w", readErr)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return response.StatusCode, &ResponseError{Status: response.StatusCode, Bytes: len(responseBody)}
+		return response.StatusCode, nil, &ResponseError{Status: response.StatusCode, Bytes: len(responseBody)}
 	}
-	return response.StatusCode, nil
+	return response.StatusCode, response.Header, nil
 }
 
 type ResponseError struct {

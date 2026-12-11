@@ -55,7 +55,9 @@ func newRouter(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jwks *au
 		r.Use(func(next http.Handler) http.Handler {
 			limited := RateLimitMiddleware(cfg)(next)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if cfg.ManagementBackendAddr != "" && r.Method == http.MethodPost && r.URL.EscapedPath() == nodeplane.ProxyAccessPath {
+				path := r.URL.EscapedPath()
+				if cfg.ManagementBackendAddr != "" && r.Method == http.MethodPost &&
+					(path == nodeplane.ProxyAccessPath || path == nodeplane.ProxyDataPath) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -99,6 +101,7 @@ func newRouter(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jwks *au
 		r.Get("/api/v1/node/desired-state", nodePlaneHandler.DesiredState)
 		if cfg.ManagementBackendAddr != "" {
 			r.With(proxyAccessRateLimit()).Post(nodeplane.ProxyAccessPath, nodePlaneHandler.ProxyAccess(transportVerifier))
+			r.With(proxyAccessRateLimit()).Post(nodeplane.ProxyDataPath, nodePlaneHandler.ProxyData(transportVerifier))
 		}
 	}
 
@@ -153,6 +156,8 @@ func newRouter(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jwks *au
 			r.Get("/quota", ch.GetQuota)
 			r.Get("/dashboard/summary", ch.DashboardSummary)
 			r.Post("/proxy-credentials", ch.ProxyCredentials)
+			r.Get("/proxy-plan", ch.ProxyPlan)
+			r.Post("/proxy-plan/free", ch.ProxyPlan)
 			r.Post("/tunnel-credentials", ch.TunnelCredentials)
 			r.Get("/servers", ch.ListServers)
 			r.Get("/servers/candidates", ch.ListServerCandidates)
@@ -248,6 +253,10 @@ func newRouter(cfg *config.Config, mgr *wg.Manager, pool *pgxpool.Pool, jwks *au
 
 			// Audit
 			r.Get("/audit-logs", ch.AdminListAuditLogs)
+			r.Get("/proxy-plans", ch.AdminProxyData)
+			r.Put("/proxy-plans", ch.AdminUpdateProxyDataLimit)
+			r.Post("/proxy-plans/promotions", ch.AdminCreateProxyPromotion)
+			r.Delete("/proxy-plans/promotions/{id}", ch.AdminRevokeProxyPromotion)
 			r.Get("/trusted-extension-origins", ch.AdminListTrustedExtensionOrigins)
 			r.Put("/trusted-extension-origins/{id}", ch.AdminUpdateTrustedExtensionOrigin)
 		})

@@ -44,6 +44,7 @@ type Server struct {
 	serverID  uuid.UUID
 	clusterID uuid.UUID
 	leases    *accessLeases
+	charge    dataCharge
 }
 
 type ipResolver interface {
@@ -140,6 +141,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseSlot(sub)
+	if claims.ProxyMetered && s.charge == nil {
+		http.Error(w, "proxy data verification unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if s.leases != nil {
 		ctx, release, err := s.leases.acquire(r.Context(), claims.TokenID, token, deadline)
 		if err != nil {
@@ -156,9 +161,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writer := &deadlineWriter{ResponseWriter: w, deadline: deadline, ctx: r.Context()}
 	defer writer.stop()
 	w = writer
+	meter := func(conn net.Conn) net.Conn {
+		if !claims.ProxyMetered {
+			return conn
+		}
+		return &meteredConn{Conn: conn, ctx: r.Context(), token: token, charge: s.charge}
+	}
 	if r.Method != http.MethodConnect {
 		serveForwardHTTP(w, r, func(ctx context.Context, target string) (net.Conn, error) {
-			return s.dialForwardTarget(ctx, sub, target)
+			conn, err := s.dialForwardTarget(ctx, sub, target)
+			if err != nil {
+				return nil, err
+			}
+			return meter(conn), nil
 		})
 		return
 	}
@@ -191,6 +206,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer targetConn.Close()
+	targetConn = meter(targetConn)
 
 	// The signed authorization applies to the entire tunnel lifetime.
 	if err := targetConn.SetDeadline(deadline); err != nil {

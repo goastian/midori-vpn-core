@@ -82,6 +82,15 @@ podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
 podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
   -f /migrations/000023_failover_contract.up.sql >/dev/null
 
+for direction in up down up; do
+  podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
+    -f "/migrations/000024_proxy_data_plan.${direction}.sql" >/dev/null
+done
+for direction in up down up; do
+  podman exec "${container}" psql -v ON_ERROR_STOP=1 -U midori -d midori_vpn \
+    -f "/migrations/000025_proxy_data_promotions.${direction}.sql" >/dev/null
+done
+
 failover_columns="$(podman exec "${container}" psql -U midori -d midori_vpn -Atc \
   "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'vpn_servers' AND column_name = 'probe_url') OR (table_name = 'peer_operations' AND column_name = 'connection_reason'))")"
 [ "${failover_columns}" = "2" ] || { printf 'error: migration 23 created %s of 2 failover columns\n' "${failover_columns}" >&2; exit 1; }
@@ -534,4 +543,4 @@ schema_mesh_columns="$(podman exec "${container}" psql -U midori -d midori_schem
   "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'mesh_members' AND column_name IN ('peer_id','mesh_ip','joined_at','is_exit_node','proxy_port','proxy_scheme','supports_tcp','supports_udp')")"
 [ "${schema_mesh_columns}" = "8" ] || { printf 'error: consolidated schema created %s of 8 final mesh-member columns\n' "${schema_mesh_columns}" >&2; exit 1; }
 
-printf 'Migration chain 1-23, migrations 9-23 rollback, and consolidated schema verified on PostgreSQL 19.\n'
+printf 'Migration chain 1-25, migrations 9-25 rollback, and consolidated schema verified on PostgreSQL 19.\n'

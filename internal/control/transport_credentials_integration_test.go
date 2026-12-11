@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func TestTransportCredentialsBindPersistentDeviceServerAndCluster(t *testing.T) 
 	encodedPublic := base64.RawURLEncoding.EncodeToString(publicKey)
 	handler := control.NewHandler(pool, &config.Config{
 		ControlNodeID: "control", ControlNodePrivateKey: encodedPrivate,
-		TransportTokenIssuer: "https://control.test",
+		TransportTokenIssuer: "https://control.test", ProxyDeviceAccessRequired: true,
 	})
 	verifier, err := proxytoken.NewVerifier("https://control.test", "control="+encodedPublic, false, "")
 	if err != nil {
@@ -135,7 +136,7 @@ func TestTransportCredentialsBindPersistentDeviceServerAndCluster(t *testing.T) 
 		DeviceID   uuid.UUID `json:"device_id"`
 	}](t, proxyRecorder)
 	proxyClaims, err := verifier.Verify(proxyResponse.ProxyToken, proxytoken.AudienceVPNProxy, server.ID, cluster.ID)
-	if err != nil || proxyClaims.UserID != user.ID || proxyClaims.DeviceID != proxyResponse.DeviceID {
+	if err != nil || proxyClaims.UserID != user.ID || proxyClaims.DeviceID != proxyResponse.DeviceID || !proxyClaims.ProxyMetered {
 		t.Fatalf("proxy claims = %#v, %v", proxyClaims, err)
 	}
 
@@ -168,7 +169,8 @@ func TestTransportCredentialsBindPersistentDeviceServerAndCluster(t *testing.T) 
 	if _, err := pool.Exec(ctx, `UPDATE users SET groups=ARRAY['vpn-users'] WHERE id=$1`, user.ID); err != nil {
 		t.Fatal(err)
 	}
-	checkAccess := control.NewNodePlaneHandler(pool, &config.Config{AppEnv: "development"}).ProxyAccess(verifier)
+	nodeHandler := control.NewNodePlaneHandler(pool, &config.Config{AppEnv: "development"})
+	checkAccess := nodeHandler.ProxyAccess(verifier)
 	body := marshalNodeRequest(t, nodeplane.ProxyAccessRequest{
 		Credential: proxyResponse.ProxyToken, ServerID: server.ID, ClusterID: cluster.ID,
 	})
@@ -190,6 +192,37 @@ func TestTransportCredentialsBindPersistentDeviceServerAndCluster(t *testing.T) 
 		if recorder.Code != tc.status {
 			t.Fatalf("proxy access status = %d, want %d", recorder.Code, tc.status)
 		}
+	}
+
+	handler.ProxyPlan(httptest.NewRecorder(), withUser(httptest.NewRequest(http.MethodPost, "/api/v1/control/proxy-plan/free", nil), user))
+	now = time.Now()
+	const limit int64 = 2_000_000_000
+	ledger := repo.NewProxyDataPlanRepo(pool)
+	if _, err := ledger.Charge(ctx, user.ID, now, limit-30); err != nil {
+		t.Fatal(err)
+	}
+	checkData := nodeHandler.ProxyData(verifier)
+	requestBody := marshalNodeRequest(t, nodeplane.ProxyDataRequest{
+		ProxyAccessRequest: nodeplane.ProxyAccessRequest{
+			Credential: proxyResponse.ProxyToken, ServerID: server.ID, ClusterID: cluster.ID,
+		},
+		Bytes: 128,
+	})
+	for _, allowed := range []int64{30, 0} {
+		recorder := httptest.NewRecorder()
+		checkData.ServeHTTP(recorder, signedNodeRequest(t, identity, nodeplane.ProxyDataPath, requestBody))
+		if recorder.Code != http.StatusNoContent || recorder.Header().Get(nodeplane.ProxyDataHeader) != strconv.FormatInt(allowed, 10) {
+			t.Fatalf("proxy debit status = %d, bytes = %q, want %d", recorder.Code, recorder.Header().Get(nodeplane.ProxyDataHeader), allowed)
+		}
+	}
+	status := httptest.NewRecorder()
+	handler.ProxyPlan(status, withUser(httptest.NewRequest(http.MethodGet, "/api/v1/control/proxy-plan", nil), user))
+	plan := decodeResponseData[struct {
+		Used       int64 `json:"used_bytes"`
+		Onboarding bool  `json:"onboarding_required"`
+	}](t, status)
+	if status.Code != http.StatusOK || plan.Used != limit || plan.Onboarding {
+		t.Fatalf("proxy plan status = %d, plan = %+v", status.Code, plan)
 	}
 	if _, err := repo.NewDeviceRepo(pool).RevokeForCleanup(ctx, user.ID, proxyResponse.DeviceID); err != nil {
 		t.Fatal(err)
